@@ -180,7 +180,7 @@ describe('a hung first rpc url: the node abstains for the tick instead of failin
         mockRpc.requests = []
         mockRpc.state = {isInitialized: true, lastTimestamp: BigInt(TICK - TIMEFRAME), protocol: 2}
         mockRpc.entries = {[TICK - TIMEFRAME]: storedUpdate(ON_CHAIN)}
-        getPricesForContract.mockImplementation(() => Promise.resolve([...CURRENT]))
+        getPricesForContract.mockImplementation(() => Promise.resolve({prices: [...CURRENT], trail: []}))
         getContractEntries.mockClear()
         buildOraclePriceUpdateTransaction.mockClear()
         nodesManager.broadcast.mockClear()

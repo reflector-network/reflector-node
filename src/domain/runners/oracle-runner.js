@@ -94,8 +94,9 @@ class OracleRunner extends RunnerBase {
             && !txExpired
             && activeAssets > 0) {
 
+            const {prices: calculated} = await getPricesForContract(this.contractId, timestamp)
             const prices = await this.__getPricesToUpdate(
-                await getPricesForContract(this.contractId, timestamp),
+                [...calculated],
                 timestamp,
                 settingsManager.getPriceHeartbeat(),
                 timeframe,

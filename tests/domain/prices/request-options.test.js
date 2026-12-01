@@ -113,4 +113,17 @@ describe('connector request options', () => {
 
         expect(options.options.sources).toEqual({AQUA: null, STELLAR_LIQUIDITY: {}})
     })
+
+    test('the node sends no conversion setting, so every node runs the connector\'s default', () => {
+        const options = normalizePriceDataFetchOptions(
+            {name: 'exchanges', providers: undefined},
+            new Asset(2, 'USD'),
+            [new Asset(2, 'BTC')],
+            1_700_000_040,
+            60,
+            1
+        )
+
+        expect(options.options).not.toHaveProperty('conversionSteps')
+    })
 })

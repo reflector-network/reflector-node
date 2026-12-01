@@ -165,7 +165,7 @@ describe('getPricesForContract', () => {
             return [{volume: prices[assetIndex], quoteVolume: 10n ** 14n, source: 'binance'}]
         })
 
-        const prices = await getPricesForContract('contract1', timestamp)
+        const {prices} = await getPricesForContract('contract1', timestamp)
 
         expect(prices).toHaveLength(2)
         expect(prices[0]).toBeGreaterThan(0n)
@@ -196,7 +196,7 @@ describe('getPricesForContract', () => {
         //volume=100, quoteVolume=2 => VWAP = 100*10^14 / 2 = 50*10^14
         feedTradesData(key, assetsMap, timestamps, () => [{volume: 100n, quoteVolume: 2n, source: 'binance'}])
 
-        const prices = await getPricesForContract('contract1', timestamp)
+        const {prices} = await getPricesForContract('contract1', timestamp)
 
         expect(prices).toHaveLength(1)
         expect(prices[0]).toBeGreaterThan(0n)
@@ -252,7 +252,7 @@ describe('getPricesForContract', () => {
             return [{volume: 50000n * (10n ** 14n), quoteVolume: 10n ** 14n, source: 'binance'}]
         })
 
-        const prices = await getPricesForContract('contract1', timestamp)
+        const {prices} = await getPricesForContract('contract1', timestamp)
         expect(prices).toHaveLength(1)
         //should still produce a price from the non-zero timestamp
         expect(prices[0]).toBeGreaterThan(0n)
@@ -282,7 +282,7 @@ describe('getPricesForContract', () => {
             {volume: 50100n * (10n ** 14n), quoteVolume: 10n ** 14n, source: 'kraken'}
         ])
 
-        const prices = await getPricesForContract('contract1', timestamp)
+        const {prices} = await getPricesForContract('contract1', timestamp)
         expect(prices).toHaveLength(1)
         expect(prices[0]).toBeGreaterThan(0n)
     })
@@ -308,7 +308,7 @@ describe('getPricesForContract', () => {
 
         feedTradesData(key, assetsMap, timestamps, () => [{volume: 50000n * (10n ** 14n), quoteVolume: 10n ** 14n, source: 'binance'}])
 
-        const prices = await getPricesForContract('beam1', timestamp)
+        const {prices} = await getPricesForContract('beam1', timestamp)
         expect(prices).toHaveLength(1)
         expect(prices[0]).toBeGreaterThan(0n)
     })
@@ -333,6 +333,59 @@ describe('getPricesForContract', () => {
         await getPricesForContract('contract1', timestamp)
 
         expect(container.settingsManager.getAssets).toHaveBeenCalledWith('contract1', timestamp)
+    })
+})
+
+describe('which rule a source gets', () => {
+    beforeEach(() => {
+        setupContainer('node1')
+    })
+
+    //own prices 100, 101 and 102; over two minutes 1,006 dollars for 10 coins
+    const threeSources = () => [
+        {volume: 300n, quoteVolume: 3n, source: 'a'},
+        {volume: 101n, quoteVolume: 1n, source: 'b'},
+        {volume: 102n, quoteVolume: 1n, source: 'c'}
+    ]
+
+    function feed(dataSource, baseAsset, assets, tradesFn) {
+        container.settingsManager.config.contracts.set('contract1', {type: ContractTypes.ORACLE, contractId: 'contract1', dataSource, baseAsset, assets, decimals, timeframe: 2 * minute})
+        feedTradesData(`${dataSource}_${baseAsset.code}`, new AssetsMap(dataSource, baseAsset, assets), [4 * minute, 5 * minute], tradesFn)
+    }
+
+    test('exchanges: all dollars over all coins', async () => {
+        feed('exchanges', new Asset(2, 'USD'), [new Asset(2, 'BTC')], threeSources)
+        const {prices, trail} = await getPricesForContract('contract1', 5 * minute)
+        expect(prices).toEqual([10060000000000000n]) //the median would be 101
+        expect(trail[0]).toMatchObject({asset: 'BTC', source: 'exchanges', rule: 'volume', price: 10060000000000000n, guard: 'kept all'})
+        expect(trail[0].sources.map(s => [s.source, s.volume, s.quoteVolume])).toEqual([['a', 600n, 6n], ['b', 202n, 2n], ['c', 204n, 2n]])
+    })
+
+    test('forex keeps the median', async () => {
+        feed('forex', new Asset(2, 'USD'), [new Asset(2, 'EUR')], threeSources)
+        const {prices, trail} = await getPricesForContract('contract1', 5 * minute)
+        expect(prices).toEqual([10100000000000000n])
+        expect(trail[0]).toMatchObject({asset: 'EUR', source: 'forex', rule: 'median', price: 10100000000000000n})
+        expect(trail[0].sources.map(s => s.price)).toEqual([10000000000000000n, 10100000000000000n, 10200000000000000n])
+    })
+
+    test('a Stellar source, with its one figure per asset, publishes the number the median gave', async () => {
+        const baseAsset = new Asset(1, 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
+        feed('pubnet', baseAsset, [new Asset(1, 'XLM')], () => [{volume: 100n, quoteVolume: 2n, source: 'pubnet'}])
+        const {prices} = await getPricesForContract('contract1', 5 * minute)
+        expect(prices).toEqual([5000000000000000n])
+    })
+
+    test('an asset that is not active has no trail entry', async () => {
+        const baseAsset = new Asset(2, 'USD')
+        const assets = [new Asset(2, 'ETH'), new Asset(2, 'BTC')]
+        feed('exchanges', baseAsset, assets, threeSources)
+        //the first asset expired: the settings manager hands back null in its place
+        container.settingsManager.getAssets = jest.fn(() => [null, assets[1]])
+        const {prices, trail} = await getPricesForContract('contract1', 5 * minute)
+        expect(prices).toHaveLength(2)
+        expect(trail[0]).toBeNull()
+        expect(trail[1]).toMatchObject({asset: 'BTC'})
     })
 })
 
@@ -482,6 +535,27 @@ describe('getPricesForPair', () => {
 
         expect(result.price).toBeGreaterThan(0n)
         expect(result.decimals).toBe(decimals)
+        expect(result.trail.quote).toEqual({fixed: true, asset: 'USD'})
+        expect(result.trail.base).toMatchObject({asset: 'ETH', source: 'exchanges', rule: 'volume'})
+    })
+
+    test('a forex side keeps the median, not the volume rule', async () => {
+        const usd = new Asset(2, 'USD')
+        const eur = new Asset(2, 'EUR')
+        //own prices 100, 101 and 102: the median is 101, all dollars over all coins would be 100.6
+        feedTradesData('forex_USD', new AssetsMap('forex', usd, [eur]), [2 * minute, 3 * minute], () => [
+            {volume: 300n, quoteVolume: 3n, source: 'a'},
+            {volume: 101n, quoteVolume: 1n, source: 'b'},
+            {volume: 102n, quoteVolume: 1n, source: 'c'}
+        ])
+
+        //the quote side is USD, the forex base asset: its price is a fixed 1 (10^14). The cross price is quote / base:
+        //10^14 * 10^14 / (101 * 10^14) = 10^14 / 101 = 990099009900 (integer division)
+        const result = await getPricesForPair('forex', eur, 'forex', usd, 3 * minute)
+
+        expect(result.trail.base).toMatchObject({asset: 'EUR', source: 'forex', rule: 'median', price: 10100000000000000n})
+        expect(result.trail.quote).toEqual({fixed: true, asset: 'USD'})
+        expect(result.price).toBe(990099009900n)
     })
 
     test('returns precise value when base asset is the source base asset', async () => {
@@ -504,5 +578,7 @@ describe('getPricesForPair', () => {
 
         expect(result.price).toBeGreaterThan(0n)
         expect(result.decimals).toBe(decimals)
+        expect(result.trail.base).toEqual({fixed: true, asset: 'USD'})
+        expect(result.trail.quote).toMatchObject({asset: 'BTC', source: 'exchanges', rule: 'volume'})
     })
 })

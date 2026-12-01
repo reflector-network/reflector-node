@@ -94,7 +94,7 @@ describe('a failed history load abstains instead of diverging', () => {
         manager.getBlockchainConnectorSettings = () => ({networkPassphrase: 'Test SDF Network ; September 2015', sorobanRpc: ['rpc']})
         container.settingsManager = manager
         getOracleContractState.mockResolvedValue({isInitialized: true, lastTimestamp: BigInt(TICK - TIMEFRAME), protocol: 2})
-        getPricesForContract.mockImplementation(() => Promise.resolve([...CURRENT]))
+        getPricesForContract.mockImplementation(() => Promise.resolve({prices: [...CURRENT], trail: []}))
         getContractEntries.mockReset()
         getContractEntries.mockImplementation(() => Promise.resolve({[TICK - TIMEFRAME]: storedUpdate(ON_CHAIN)}))
         buildOraclePriceUpdateTransaction.mockClear()

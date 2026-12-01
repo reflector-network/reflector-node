@@ -1,5 +1,5 @@
 const {ContractTypes, getMajority, compareStrings} = require('@reflector/reflector-shared')
-const {getMedianPrice, getVWAP, getPreciseValue, calcCrossPrice} = require('../../utils/price-utils')
+const {getMedianPrice, getVWAP, getVolumeWeightedPrice, getPreciseValue, calcCrossPrice} = require('../../utils/price-utils')
 const logger = require('../../logger')
 const container = require('../container')
 const {dissentLog} = require('./dissent-log')
@@ -11,19 +11,82 @@ const {dissentLog} = require('./dissent-log')
  */
 
 /**
- * @param {TimestampTradeData} tradesData - trades data
- * @param {number} decimals - decimals
- * @returns {BigInt[]}
+ * Data sources that keep the median of one price per provider; every other source gets the volume-weighted price
+ * @type {Set<string>}
  */
-function calcPrice(tradesData, decimals) {
+const medianSources = new Set(['forex'])
+
+/**
+ * @typedef {Object} SourceSample
+ * @property {string} source - provider
+ * @property {bigint} volume - its dollars
+ * @property {bigint} quoteVolume - its coins
+ */
+
+/**
+ * @typedef {SourceSample[]} AssetSamples
+ */
+
+/**
+ * @typedef {Object} PriceDetails
+ * @property {'median'|'volume'} rule - the rule that gave the price
+ * @property {bigint} price - the price
+ * @property {bigint} median - median of the providers' own prices
+ * @property {string} guard - what the 4% guard did
+ * @property {object[]} sources - the providers with their volumes
+ */
+
+/**
+ * @typedef {Object} PricesWithTrail
+ * @property {bigint[]} prices - price per asset
+ * @property {Array<(object|null)>} trail - per asset: where the price came from, null when the asset is not active
+ */
+
+/**
+ * @typedef {Object} AssetPrice
+ * @property {bigint} price - the price
+ * @property {number} decimals - decimals of the price
+ * @property {(object|null)} trail - where the price came from; a window without volume gives a trail with price 0 and no sources
+ */
+
+/**
+ * @typedef {Object} PairPrice
+ * @property {bigint} price - the price
+ * @property {number} decimals - decimals of the price
+ * @property {object} trail - where each side came from, {base, quote}; a side is a trail entry or {fixed, asset} for the base asset
+ */
+
+/**
+ * @typedef {Object} PriceCalculation
+ * @property {bigint[]} prices - price per asset
+ * @property {PriceDetails[]} details - how each price was reached
+ */
+
+/**
+ * @param {AssetSamples[]} tradesData - trades data
+ * @param {number} decimals - decimals
+ * @param {string} dataSource - data source, it decides the rule
+ * @returns {PriceCalculation}
+ */
+function calcPrice(tradesData, decimals, dataSource) {
     const prices = Array(tradesData.length).fill(0n)
+    const details = Array(tradesData.length)
     for (let i = 0; i < tradesData.length; i++) {
-        const assetTradesData = tradesData[i] || []
-        const assetPrices = assetTradesData.map(td => getVWAP(td.volume, td.quoteVolume, decimals))
-        prices[i] = getMedianPrice(assetPrices) || 0n
+        const samples = tradesData[i] || []
+        if (medianSources.has(dataSource)) {
+            const sources = samples.map(({source, volume, quoteVolume}) =>
+                ({source, volume, quoteVolume, price: getVWAP(volume, quoteVolume, decimals)}))
+            const price = getMedianPrice(sources.map(s => s.price)) || 0n
+            prices[i] = price
+            details[i] = {rule: 'median', price, median: price, guard: 'none', sources}
+        } else {
+            const detail = getVolumeWeightedPrice(samples, decimals)
+            prices[i] = detail.price
+            details[i] = {rule: 'volume', ...detail}
+        }
     }
 
-    return prices
+    return {prices, details}
 }
 
 const minute = 60 * 1000
@@ -31,7 +94,7 @@ const minute = 60 * 1000
 /**
  * @param {string} contractId - source
  * @param {number} timestamp - current timestamp
- * @returns {Promise<BigInt[]>}
+ * @returns {Promise<PricesWithTrail>}
  */
 async function getPricesForContract(contractId, timestamp) {
     const {settingsManager} = container
@@ -61,16 +124,17 @@ async function getPricesForContract(contractId, timestamp) {
     }
 
     //compute price
-    const prices = calcPrice(tradesData, settingsManager.getDecimals(contractId))
+    const {prices, details} = calcPrice(tradesData, settingsManager.getDecimals(contractId), contract.dataSource)
     logger.trace({msg: 'Prices for data', contract: contractId, timestamp, prices: prices.map(p => p.toString())})
-    return prices
+    const trail = details.map((detail, i) => assets[i] ? {asset: assets[i].code, source: contract.dataSource, ...detail} : null)
+    return {prices, trail}
 }
 
 /**
  *
  * @param {number} assetsLength - total number of assets
  * @param {TimestampTradeData[]} concensusData - consensus data
- * @returns {TimestampTradeData}
+ * @returns {AssetSamples[]}
  */
 function aggrTradesData(assetsLength, concensusData) {
     const totalTradesData = Array(assetsLength).fill(0n).map(() => new Map())
@@ -86,7 +150,7 @@ function aggrTradesData(assetsLength, concensusData) {
             for (const sourceTradeData of assetTradeData) {
                 let sourceTotalTradesData = totalAssetTradesData.get(sourceTradeData.source)
                 if (!sourceTotalTradesData) {
-                    sourceTotalTradesData = {volume: 0n, quoteVolume: 0n}
+                    sourceTotalTradesData = {source: sourceTradeData.source, volume: 0n, quoteVolume: 0n}
                     totalAssetTradesData.set(sourceTradeData.source, sourceTotalTradesData)
                 }
                 sourceTotalTradesData.volume += sourceTradeData.volume
@@ -98,20 +162,36 @@ function aggrTradesData(assetsLength, concensusData) {
     return tradesData
 }
 
+/**
+ * @param {string} source - data source
+ * @param {Asset} baseAsset - base asset of the source
+ * @param {Asset} asset - asset to price
+ * @param {number} timestamp - current timestamp
+ * @returns {Promise<AssetPrice>}
+ */
 async function getPriceForAsset(source, baseAsset, asset, timestamp) {
     const {settingsManager} = container
     const tradesData = aggrTradesData(1, await getConcensusData(source, baseAsset, [asset], timestamp, minute))
     const decimals = settingsManager.getDecimals()
     if (!tradesData || tradesData.length === 0 || tradesData[0] === null) {
         logger.warn({msg: 'Volume for asset not found', asset: asset.toString(), timestamp, source, baseAsset: baseAsset.toString()})
-        return {price: 0n, decimals}
+        return {price: 0n, decimals, trail: null}
     }
-    const price = calcPrice(tradesData, decimals)[0]
+    const {prices, details} = calcPrice(tradesData, decimals, source)
+    const price = prices[0]
     if (price === 0n)
         logger.debug({msg: 'Price for asset not found', asset: asset.toString(), timestamp, source, baseAsset: baseAsset.toString()})
-    return {price, decimals}
+    return {price, decimals, trail: {asset: asset.code, source, ...details[0]}}
 }
 
+/**
+ * @param {string} baseSource - data source of the base side
+ * @param {Asset} baseAsset - base side
+ * @param {string} quoteSource - data source of the quote side
+ * @param {Asset} quoteAsset - quote side
+ * @param {number} timestamp - current timestamp
+ * @returns {Promise<PairPrice>}
+ */
 async function getPricesForPair(baseSource, baseAsset, quoteSource, quoteAsset, timestamp) {
     const {settingsManager} = container
     const decimals = settingsManager.getDecimals()
@@ -124,17 +204,17 @@ async function getPricesForPair(baseSource, baseAsset, quoteSource, quoteAsset, 
     const isBaseAsset = (baseAsset, asset) => baseAsset.equals(asset, networkPassphrase)
 
     const baseAssetPrice = isBaseAsset(defaultBaseAsset, baseAsset)
-        ? {price: getPreciseValue(1n, decimals), decimals}
+        ? {price: getPreciseValue(1n, decimals), decimals, trail: {fixed: true, asset: baseAsset.code}}
         : await getPriceForAsset(baseSource, defaultBaseAsset, baseAsset, timestamp)
 
     const quoteAssetPrice = isBaseAsset(defaultQuoteAsset, quoteAsset)
-        ? {price: getPreciseValue(1n, decimals), decimals}
+        ? {price: getPreciseValue(1n, decimals), decimals, trail: {fixed: true, asset: quoteAsset.code}}
         : await getPriceForAsset(quoteSource, defaultQuoteAsset, quoteAsset, timestamp)
 
     const price = calcCrossPrice(quoteAssetPrice.price, baseAssetPrice.price, decimals)
     if (price === 0n)
         logger.debug({msg: 'Price for pair not found', baseAsset: baseAsset.toString(), quoteAsset: quoteAsset.toString(), timestamp})
-    return {price, decimals}
+    return {price, decimals, trail: {base: baseAssetPrice.trail, quote: quoteAssetPrice.trail}}
 }
 
 /**
