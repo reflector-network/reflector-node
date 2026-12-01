@@ -28,6 +28,21 @@ const medianSources = new Set(['forex'])
  */
 
 /**
+ * @typedef {Object} NotAgreedSource
+ * @property {string} source - exchange
+ * @property {number} minutes - samples with volume this node held for it in the window that were not returned
+ */
+
+/**
+ * @typedef {NotAgreedSource[]} NotAgreedSources
+ */
+
+/**
+ * @typedef {Object} ConsensusReport
+ * @property {NotAgreedSources[]} [notAgreed] - per asset, sorted by exchange; set by getConcensusData (log only)
+ */
+
+/**
  * @typedef {Object} PriceDetails
  * @property {'median'|'volume'} rule - the rule that gave the price
  * @property {bigint} price - the price
@@ -53,7 +68,7 @@ const medianSources = new Set(['forex'])
  * @typedef {Object} PairPrice
  * @property {bigint} price - the price
  * @property {number} decimals - decimals of the price
- * @property {object} trail - where each side came from, {base, quote}; a side is a trail entry or {fixed, asset} for the base asset
+ * @property {object} trail - where each side came from, {base, quote}; a side is a trail entry, or {fixed, asset} when it is its source's base asset (either side can be)
  */
 
 /**
@@ -107,13 +122,15 @@ async function getPricesForContract(contractId, timestamp) {
     //get assets for the contract
     const assets = settingsManager.getAssets(contract.contractId, timestamp)
 
-    //get trades data
+    //get trades data; the report is for the price trail only
+    const report = {}
     const concensusData = await getConcensusData(
         contract.dataSource,
         contract.baseAsset,
         assets,
         timestamp,
-        contract.timeframe
+        contract.timeframe,
+        report
     )
     //aggregate trades data
     const tradesData = aggrTradesData(assets.length, concensusData)
@@ -126,7 +143,9 @@ async function getPricesForContract(contractId, timestamp) {
     //compute price
     const {prices, details} = calcPrice(tradesData, settingsManager.getDecimals(contractId), contract.dataSource)
     logger.trace({msg: 'Prices for data', contract: contractId, timestamp, prices: prices.map(p => p.toString())})
-    const trail = details.map((detail, i) => assets[i] ? {asset: assets[i].code, source: contract.dataSource, ...detail} : null)
+    const trail = details.map((detail, i) => assets[i]
+        ? {asset: assets[i].code, source: contract.dataSource, ...detail, notAgreed: report.notAgreed?.[i] || []}
+        : null)
     return {prices, trail}
 }
 
@@ -171,7 +190,9 @@ function aggrTradesData(assetsLength, concensusData) {
  */
 async function getPriceForAsset(source, baseAsset, asset, timestamp) {
     const {settingsManager} = container
-    const tradesData = aggrTradesData(1, await getConcensusData(source, baseAsset, [asset], timestamp, minute))
+    //the report is for the price trail only
+    const report = {}
+    const tradesData = aggrTradesData(1, await getConcensusData(source, baseAsset, [asset], timestamp, minute, report))
     const decimals = settingsManager.getDecimals()
     if (!tradesData || tradesData.length === 0 || tradesData[0] === null) {
         logger.warn({msg: 'Volume for asset not found', asset: asset.toString(), timestamp, source, baseAsset: baseAsset.toString()})
@@ -181,7 +202,7 @@ async function getPriceForAsset(source, baseAsset, asset, timestamp) {
     const price = prices[0]
     if (price === 0n)
         logger.debug({msg: 'Price for asset not found', asset: asset.toString(), timestamp, source, baseAsset: baseAsset.toString()})
-    return {price, decimals, trail: {asset: asset.code, source, ...details[0]}}
+    return {price, decimals, trail: {asset: asset.code, source, ...details[0], notAgreed: report.notAgreed?.[0] || []}}
 }
 
 /**
@@ -238,9 +259,11 @@ function buildNodeMasks(nodes) {
  * @param {Asset[]} assets - assets to get data for
  * @param {number} timestamp - timestamp to get data for
  * @param {number} timeframe - timeframe to get data for
+ * @param {ConsensusReport} [report] - log only: filled with what this node held and the function did not return; the
+ * returned data is the same with or without it
  * @returns {Promise<TimestampTradeData[]>}
  */
-async function getConcensusData(source, base, assets, timestamp, timeframe) {
+async function getConcensusData(source, base, assets, timestamp, timeframe, report) {
     const {settingsManager, tradesManager} = container
 
     const majorityCount = getMajority(settingsManager.nodes.size)
@@ -268,6 +291,9 @@ async function getConcensusData(source, base, assets, timestamp, timeframe) {
     const missing = new Set()
     const mismatched = new Set()
     const candidate = []
+    //log only: per asset, the samples with volume this node held, by exchange; null without a report, and once a count
+    //has failed, so a partial count never reaches the report
+    let held = report ? assets.map(() => new Map()) : null
 
     //get trades data for the current timestamp
     while (currentTimestamp < timestamp) {
@@ -279,6 +305,16 @@ async function getConcensusData(source, base, assets, timestamp, timeframe) {
             assets,
             currentTimestamp
         )
+
+        //log only: what this node holds for the minute is counted before any of the skips below
+        if (held) {
+            try {
+                countSamples(held, tradesData.get(currentPubkey))
+            } catch (err) {
+                held = null
+                warnNotAgreedFailed(err)
+            }
+        }
 
         //count the cluster members that actually hold a row for this minute - Trades.getTradesData returns an entry
         //for every node that ever pushed anything, and its value is null when that node has nothing for this minute
@@ -368,6 +404,8 @@ async function getConcensusData(source, base, assets, timestamp, timeframe) {
     })
     if (masks.size === 0) {
         logger.debug({msg: 'No matching nodes found', source, base: base.code})
+        if (held) //log only: nothing is returned, so nothing this node held was agreed
+            reportNotAgreed(report, held, [])
         return []
     }
     //the most frequent agreement set; among equally frequent ones the first seen wins
@@ -381,7 +419,76 @@ async function getConcensusData(source, base, assets, timestamp, timeframe) {
         .filter(({mask}) => (mask & bestMask) === bestMask)
         .map(({sample}) => sample)))
     logger.debug({msg: 'Best matching mask found', source, base: base.code, bestMask: bestMask.toString(16), occurrences: masks.get(bestMask).occurrences, nodes: [...masks.get(bestMask).nodes].join(', ')})
+    if (held) //log only
+        reportNotAgreed(report, held, result)
     return result
+}
+
+/**
+ * Fixed message text of the warning written when the count of what this node held, or its list, failed
+ * @type {string}
+ */
+const notAgreedFailedMessage = 'Price trail notAgreed failed'
+
+/**
+ * Log only: writes the warning for a failed count or list. Never throws: a failure of the warning itself is dropped.
+ * @param {*} err - what was thrown
+ */
+function warnNotAgreedFailed(err) {
+    try {
+        logger.warn({msg: notAgreedFailedMessage, error: err instanceof Error ? err.message : String(err)})
+    } catch {
+        //nothing more can be logged
+    }
+}
+
+/**
+ * Log only: puts on the report the exchanges this node held that are not in the returned data. Never throws: on a
+ * failure it writes a warning and leaves report.notAgreed unset.
+ * @param {ConsensusReport} report - the caller's report
+ * @param {Array<Map<string, number>>} held - per asset: samples with volume this node held, per exchange
+ * @param {TimestampTradeData[]} returned - what getConcensusData returns
+ */
+function reportNotAgreed(report, held, returned) {
+    try {
+        report.notAgreed = listNotAgreed(held, returned)
+    } catch (err) {
+        warnNotAgreedFailed(err)
+    }
+}
+
+/**
+ * Log only: counts one minute's samples with volume per asset and exchange.
+ * @param {Array<Map<string, number>>} counts - per asset: samples per exchange
+ * @param {TimestampTradeData} [rows] - one minute's samples, per asset
+ */
+function countSamples(counts, rows) {
+    if (!rows)
+        return
+    for (let assetIndex = 0; assetIndex < counts.length && assetIndex < rows.length; assetIndex++) {
+        const assetData = rows[assetIndex] || []
+        for (let sourceIndex = 0; sourceIndex < assetData.length; sourceIndex++) {
+            const sample = assetData[sourceIndex]
+            if (sample?.volume > 0n)
+                counts[assetIndex].set(sample.source, (counts[assetIndex].get(sample.source) || 0) + 1)
+        }
+    }
+}
+
+/**
+ * Log only: the exchanges this node held samples with volume for that are not in the returned data.
+ * @param {Array<Map<string, number>>} held - per asset: samples with volume this node held, per exchange
+ * @param {TimestampTradeData[]} returned - what getConcensusData returns
+ * @returns {NotAgreedSources[]} per asset, sorted by exchange
+ */
+function listNotAgreed(held, returned) {
+    const kept = held.map(() => new Map())
+    for (const timestampData of returned)
+        countSamples(kept, timestampData)
+    return held.map((counts, assetIndex) => [...counts]
+        .map(([source, count]) => ({source, minutes: count - (kept[assetIndex].get(source) || 0)}))
+        .filter(({minutes}) => minutes > 0)
+        .sort((a, b) => compareStrings(a.source, b.source)))
 }
 
 /**

@@ -2,6 +2,7 @@ const {buildOracleInitTransaction, isTimestampValid, buildOraclePriceUpdateTrans
 const statisticsManager = require('../statistics-manager')
 const container = require('../container')
 const {getPricesForContract} = require('../prices/price-manager')
+const {logFeedPrices} = require('../prices/price-trail')
 const logger = require('../../logger')
 const {getAccount} = require('../../utils')
 const {getPriceDiff} = require('../../utils/price-utils')
@@ -94,7 +95,7 @@ class OracleRunner extends RunnerBase {
             && !txExpired
             && activeAssets > 0) {
 
-            const {prices: calculated} = await getPricesForContract(this.contractId, timestamp)
+            const {prices: calculated, trail} = await getPricesForContract(this.contractId, timestamp)
             const prices = await this.__getPricesToUpdate(
                 [...calculated],
                 timestamp,
@@ -102,6 +103,8 @@ class OracleRunner extends RunnerBase {
                 timeframe,
                 assets
             )
+            //log only: written also when nothing is published below
+            logFeedPrices(this.contractId, timestamp, trail, calculated, prices)
             if (prices.filter(price => price !== 0n).length === 0) {
                 logger.trace({msg: 'No prices to update', contract: this.contractId, timestamp})
                 return false //no prices to update

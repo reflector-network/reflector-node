@@ -13,6 +13,7 @@ jest.mock('../../../src/utils', () => ({
 jest.mock('../../../src/domain/prices/price-manager', () => ({
     getPricesForContract: jest.fn()
 }))
+jest.mock('../../../src/domain/prices/price-trail', () => ({logFeedPrices: jest.fn()}))
 jest.mock('../../../src/domain/data-sources-manager', () => ({
     setGateways: jest.fn(),
     setDataSources: jest.fn(),
@@ -24,6 +25,7 @@ jest.mock('../../../src/domain/data-sources-manager', () => ({
 
 const {ContractTypes, getOracleContractState, getContractEntries, buildOraclePriceUpdateTransaction} = require('@reflector/reflector-shared')
 const {getPricesForContract} = require('../../../src/domain/prices/price-manager')
+const {logFeedPrices} = require('../../../src/domain/prices/price-trail')
 const container = require('../../../src/domain/container')
 const logger = require('../../../src/logger')
 const SettingsManager = require('../../../src/domain/settings-manager')
@@ -37,6 +39,7 @@ const TICK = 1000 * HEARTBEAT + 3 * TIMEFRAME
 const ON_CHAIN = [1_000_000_000n, 2_000_000_000n]
 //asset 0 moved 1 ppb (below its 10 permille threshold), asset 1 moved 50% (above it)
 const CURRENT = [1_000_000_001n, 3_000_000_000n]
+const TRAIL = [{asset: 'BTC'}, {asset: 'ETH'}]
 
 /**
  * @param {bigint[]} prices - prices of assets 0..n-1, all present
@@ -94,7 +97,8 @@ describe('a failed history load abstains instead of diverging', () => {
         manager.getBlockchainConnectorSettings = () => ({networkPassphrase: 'Test SDF Network ; September 2015', sorobanRpc: ['rpc']})
         container.settingsManager = manager
         getOracleContractState.mockResolvedValue({isInitialized: true, lastTimestamp: BigInt(TICK - TIMEFRAME), protocol: 2})
-        getPricesForContract.mockImplementation(() => Promise.resolve({prices: [...CURRENT], trail: []}))
+        getPricesForContract.mockImplementation(() => Promise.resolve({prices: [...CURRENT], trail: TRAIL}))
+        logFeedPrices.mockClear()
         getContractEntries.mockReset()
         getContractEntries.mockImplementation(() => Promise.resolve({[TICK - TIMEFRAME]: storedUpdate(ON_CHAIN)}))
         buildOraclePriceUpdateTransaction.mockClear()
@@ -111,10 +115,14 @@ describe('a failed history load abstains instead of diverging', () => {
     ])('a %s node whose load fails signs nothing, while a healthy node signs the thresholded payload', async (label, cache) => {
         const healthy = makeNode()
         expect(await healthy.__workerFn(TICK)).toBe(true)
+        //the calculated prices stay apart from the thresholded ones that go into the update
+        expect(logFeedPrices).toHaveBeenCalledWith(CONTRACT_ID, TICK, TRAIL, CURRENT, [0n, 3_000_000_000n])
 
         const failing = makeNode(cache)
         getContractEntries.mockRejectedValueOnce(new Error('rpc down'))
         await expect(failing.__workerFn(TICK)).rejects.toThrow('Price history load failed; abstaining from this tick')
+        //the node that abstains writes no price trail
+        expect(logFeedPrices).toHaveBeenCalledTimes(1)
 
         //the healthy node zeroes the sub-threshold asset against the on-chain reference
         expect(await signedPayload(healthy)).toEqual([0n, 3_000_000_000n])
@@ -122,6 +130,17 @@ describe('a failed history load abstains instead of diverging', () => {
         expect(failing.__buildAndSubmitTransaction).not.toHaveBeenCalled()
         expect(await signedPayload(failing)).toBe(null)
         expect(buildOraclePriceUpdateTransaction).toHaveBeenCalledTimes(1)
+    })
+
+    test('a tick that publishes nothing still writes the price trail', async () => {
+        const node = makeNode()
+        //no asset moved: both stay below their threshold
+        getPricesForContract.mockImplementationOnce(() => Promise.resolve({prices: [...ON_CHAIN], trail: TRAIL}))
+
+        expect(await node.__workerFn(TICK)).toBe(false)
+
+        expect(node.__buildAndSubmitTransaction).not.toHaveBeenCalled()
+        expect(logFeedPrices).toHaveBeenCalledWith(CONTRACT_ID, TICK, TRAIL, ON_CHAIN, [0n, 0n])
     })
 
     test('the worker absorbs the abstention and schedules the next tick', async () => {

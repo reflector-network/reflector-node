@@ -40,3 +40,101 @@ Check [examples](https://github.com/reflector-network/reflector-contract#usage-e
   Utility for testing admin dashboard with various emulated node/cluster states
 - **Stellar trades emulator**  
   Simple trading bot for generating relevant trades activity on Testnet and Futurenet
+
+### How a price is calculated
+
+Every minute each node sends the other nodes what it read from its data sources, per source and asset: the coins
+traded and what was paid for them in the source's base asset (dollars, for the exchanges). Prices are never sent. A
+node computes only from the figures the nodes agree on: a figure counts when a majority of the nodes reported it
+identically, and of those a node keeps the ones held by the group of nodes that agreed most often over the round, so
+every node of that group computes from the same data.
+
+From the agreed figures, the price of an asset is calculated in one of two ways, depending on the data source:
+
+- **Exchanges and Stellar sources: all dollars over all coins.** Each exchange's dollars and coins are summed over the
+  round, and an exchange without dollars or without coins is left aside. The 4% guard then compares each exchange's
+  own price (its dollars over its coins) with a median of the exchanges' own prices, and leaves out an exchange more
+  than 4% away from it. When the exchanges are too far apart for the guard to tell which one is wrong, it leaves none
+  out. The price is the dollars of the exchanges that are kept divided by their coins, so an exchange counts by what
+  trades on it. A single exchange's own price is used as it is. A Stellar source hands the node one figure per asset,
+  so its price is that figure's own price.
+- **Forex: the median.** A forex provider publishes a rate, not trades, so there is no volume to weigh by. The price is
+  the median of the providers' rates. Rates more than 4% below that median, or 5% or more above it, are then left out.
+  When some are left out and more than one rate remains, the median of the rest is the price; when no rate or one rate
+  remains, the first median stays the price.
+
+The node itself converts no currency. Any conversion of an exchange's USDT or USDC amounts into dollars happens in the
+exchanges connector, before the nodes exchange the figures: see the
+[exchanges connector README](https://github.com/reflector-network/reflector-exchanges-connector#readme).
+
+Subscriptions use the same calculation over the last minute, where an oracle feed uses its whole round.
+
+### Reading the price trail
+
+Any price a node publishes can be traced from its own log. For an oracle feed, a node writes one record per active
+asset for every round in which it calculates prices, also when it publishes nothing in the end. For subscriptions, it
+writes one record for every notification it adds. A node that abstains from a round, or has no trades data at all
+for it, writes none.
+
+The records go to `logs/combined.log` in the node's home directory at level `info`, with the message text
+`Price trail` (`"msg":"Price trail"`).
+
+Every price and amount is a whole number written as text, exactly as the node computed with it. A price is scaled by
+the price decimals, which the record does not carry: those of the contract for a feed, those of the cluster for a
+subscription, 14 unless the cluster config sets others (with 14 decimals, `150000000000000` is 1.5). For the exchanges
+source, the dollars and the coins are in units of 0.0000001.
+
+A feed record has these fields:
+
+- `contract`, `timestamp`: the oracle contract and the round's timestamp.
+- `asset`, `source`: the asset and its data source.
+- `price`: the price this node puts into the update for the asset; `0` when the asset is not in it.
+- `calculated`: the price calculated in this round; `0` when there was none.
+- `origin`: where `price` came from.
+  - `calculated`: calculated in this round.
+  - `last on-chain price`: nothing was calculated, and the heartbeat publishes the last price on chain again.
+  - `below threshold`: calculated, but it moved less than the asset's threshold since the last price on chain, so it
+    is not published.
+  - `no price`: nothing was calculated and nothing is published.
+- `rule`: `volume` (all dollars over all coins) or `median` (forex).
+- `median`: for `volume`, the median the 4% guard compared with; for `median`, the price.
+- `guard`: what the 4% guard did. `none`: it did not run (one exchange or none, or forex, whose median leaves out its
+  own outliers). `kept all`: no exchange was left out. `left out`: at least one exchange was left out, see `kept`.
+  `cannot tell`: the exchanges were too far apart to tell which one is wrong, so none was left out.
+- `exchanges`: one entry per exchange (for forex, per provider; for `volume`, only those with dollars and coins) with
+  the agreed figures of the round: `source`, `volume`, `quoteVolume` and `price` (its own price, `volume` over
+  `quoteVolume`); for `volume` also `share` (its part of all the coins, in hundredths of a percent: `10000` is 100%),
+  `voted` (whether its price counted in the guard's median) and `kept` (whether it is in the sum). What `volume` and
+  `quoteVolume` are depends on the source: for the exchanges, the dollars paid and the coins traded; for a Stellar
+  source, the amount paid in the source's base asset and the amount of the asset; for forex, made-up amounts that only
+  carry the provider's rate.
+- `notAgreed`: the exchanges for which this node read figures with volume in the round that are not in the agreed
+  data, each with `minutes`, the number of such minutes. It is empty when everything this node read was agreed.
+
+An asset without agreed figures has `calculated` `0`. An exchange can be in both `exchanges` and `notAgreed`:
+`exchanges` sums the minutes the nodes agreed on, and `notAgreed` counts the others. A Stellar source hands the node
+one figure per asset without an exchange name, so its record's `exchanges` entry has no `source`, and a `notAgreed`
+entry carries `minutes` only. Why the nodes did not agree on a figure is in the node's debug lines and in its warning
+`Nodes absent from or disagreeing with majority-agreed trades samples`.
+
+A subscription record has these fields:
+
+- `contract`, `subscription`, `timestamp`: the subscriptions contract, the subscription id and the minute.
+- `price`: the price the notification carries.
+- `calculated`: the price this minute gave; `0` when there was none.
+- `origin`: `calculated` (from this minute), or `previous price` (a heartbeat notification in a minute without a price
+  carries the price of the previous notification).
+- `base`, `quote`: the two sides of the pair. A side that is its source's base asset is
+  `{"fixed": true, "asset": ...}`, its price being 1. Any other side has the fields `asset`, `source`, `rule`,
+  `price`, `median`, `guard`, `exchanges` and `notAgreed` of a feed record, over the last minute.
+
+For the exchanges source, a record can be read beside the exchanges connector's `Dollar conversion` lines, which
+count time differently. A record's `timestamp` is in milliseconds and is the end of the window it covers. A line's
+`ts` is in seconds and is the start of a candle's minute. The node files each candle under the minute it ends, one
+minute after its `ts`. So a feed record with `timestamp` T and a five-minute timeframe is explained by the lines with
+`ts` from `T/1000 - 300` to `T/1000 - 60`, and the line with `ts` `T/1000` belongs to the next round. With another
+timeframe, 300 is that timeframe in seconds. A subscription record with `timestamp` T is explained by one line, the
+one with `ts` `T/1000 - 60`. For example, a five-minute feed record with `timestamp` `1796126400000` (12:00 UTC) is
+explained by the five lines with `ts` `1796126100` (11:55) to `1796126340` (11:59), and the line with `ts`
+`1796126400` (12:00) belongs to the record of `1796126700000`. A subscription record with `timestamp`
+`1796126400000` is explained by the line with `ts` `1796126340`.

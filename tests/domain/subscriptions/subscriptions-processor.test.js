@@ -1,10 +1,13 @@
 /*eslint-disable no-undef */
 const SubscriptionProcessor = require('../../../src/domain/subscriptions/subscriptions-processor')
 const {getPricesForPair} = require('../../../src/domain/prices/price-manager')
+const {logSubscriptionPrice} = require('../../../src/domain/prices/price-trail')
+const logger = require('../../../src/logger')
 
 jest.mock('../../../src/domain/prices/price-manager', () => ({
     getPricesForPair: jest.fn()
 }))
+jest.mock('../../../src/domain/prices/price-trail', () => ({logSubscriptionPrice: jest.fn()}))
 jest.mock('../../../src/domain/subscriptions/subscriptions-sync-data', () => jest.fn().mockImplementation(({syncData, timestamp}) => ({
     calculateHash: jest.fn().mockResolvedValue(),
     sign: jest.fn()
@@ -34,6 +37,7 @@ describe('SubscriptionProcessor', () => {
         }
         processor = new SubscriptionProcessor(contractId, subscriptionManagerMock)
         getPricesForPair.mockReset()
+        logSubscriptionPrice.mockClear()
     })
 
     it('hands the bound it is given to the event processing unchanged (N-2)', async () => {
@@ -48,6 +52,7 @@ describe('SubscriptionProcessor', () => {
         subscriptionManagerMock.subscriptions = [{id: 1n, status: 0, lastCharge: 0}]
         await expect(processor.getSubscriptionActions(timestamp)).resolves.toBe(null)
         expect(getPricesForPair).not.toHaveBeenCalled()
+        expect(logSubscriptionPrice).not.toHaveBeenCalled()
     })
 
     it('should process no subscriptions if none are active', async () => {
@@ -96,6 +101,63 @@ describe('SubscriptionProcessor', () => {
         const result = await processor.getSubscriptionActions(timestamp)
         expect(result.events.length).toBe(1)
         expect(result.events[0].id).toBe(sub.id)
+        expect(logSubscriptionPrice).toHaveBeenCalledWith(
+            expect.objectContaining({subscriptionId: 2n, timestamp, price: 1200n, calculated: 1200n}))
+    })
+
+    it('a failing price trail record does not stand between a notification and its sync data', async () => {
+        const sub = {
+            id: 7n,
+            base: {source: 'src', asset: {code: 'BTC'}},
+            quote: {source: 'src', asset: {code: 'USD'}},
+            heartbeat: 10,
+            threshold: 10,
+            lastCharge: timestamp,
+            webhook: [],
+            status: 0
+        }
+        subscriptionManagerMock.subscriptions = [sub]
+        //the container works on this copy in place
+        const syncData = {[sub.id]: {lastPrice: '1000', lastNotification: timestamp - 60 * 1000}}
+        subscriptionManagerMock.lastSyncData.getSyncDataCopy.mockReturnValue(syncData)
+        getPricesForPair.mockResolvedValue({price: 1200n, decimals: 7})
+        //the real record never throws; this one does, so the test pins the order whatever the log call does
+        logSubscriptionPrice.mockImplementationOnce(() => {
+            throw new Error('log failed')
+        })
+        logger.error.mockClear()
+
+        const result = await processor.getSubscriptionActions(timestamp)
+
+        expect(result.events.length).toBe(1)
+        expect(syncData[sub.id]).toEqual({lastNotification: timestamp, lastPrice: '1200'})
+        //the throw reaches the subscription's own try/catch, after the sync data was updated
+        expect(logger.error).toHaveBeenCalledTimes(1)
+        expect(logger.error.mock.calls[0][0].err.message).toBe('log failed')
+        logger.error.mockClear()
+    })
+
+    it('writes no price trail for a subscription that does not fire', async () => {
+        const sub = {
+            id: 6n,
+            base: {source: 'src', asset: {code: 'BTC'}},
+            quote: {source: 'src', asset: {code: 'USD'}},
+            heartbeat: 10,
+            threshold: 10,
+            lastCharge: timestamp,
+            webhook: [],
+            status: 0
+        }
+        subscriptionManagerMock.subscriptions = [sub]
+        subscriptionManagerMock.lastSyncData.getSyncDataCopy.mockReturnValue({
+            [sub.id]: {lastPrice: '1000', lastNotification: timestamp}
+        })
+        //the price is computed every tick, but it moved less than the threshold and the heartbeat is not due
+        getPricesForPair.mockResolvedValue({price: 1000n, decimals: 7})
+        const result = await processor.getSubscriptionActions(timestamp)
+        expect(getPricesForPair).toHaveBeenCalledTimes(1)
+        expect(result.events.length).toBe(0)
+        expect(logSubscriptionPrice).not.toHaveBeenCalled()
     })
 
     it('should add an event if heartbeat time has passed', async () => {
@@ -113,10 +175,14 @@ describe('SubscriptionProcessor', () => {
         subscriptionManagerMock.lastSyncData.getSyncDataCopy.mockReturnValue({
             [sub.id]: {lastPrice: '1000', lastNotification: timestamp - 2 * 60 * 1000}
         })
-        getPricesForPair.mockResolvedValue({price: 1000n, decimals: 7})
+        //no price this minute: the heartbeat notification carries the previous one
+        const trail = {base: {asset: 'ETH', source: 'src', rule: 'volume', price: 0n, sources: []}, quote: {fixed: true, asset: 'USD'}}
+        getPricesForPair.mockResolvedValue({price: 0n, decimals: 7, trail})
         const result = await processor.getSubscriptionActions(timestamp)
         expect(result.events.length).toBe(1)
         expect(result.events[0].id).toBe(sub.id)
+        expect(logSubscriptionPrice).toHaveBeenCalledTimes(1)
+        expect(logSubscriptionPrice).toHaveBeenCalledWith({contractId, subscriptionId: 3n, timestamp, price: 1000n, calculated: 0n, trail})
     })
 
     it('should handle errors in processing subscriptions gracefully', async () => {

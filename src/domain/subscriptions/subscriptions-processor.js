@@ -3,6 +3,7 @@ const {sha256} = require('../../utils/crypto-helper')
 const logger = require('../../logger')
 const container = require('../container')
 const {getPricesForPair} = require('../prices/price-manager')
+const {logSubscriptionPrice} = require('../prices/price-trail')
 const {getPriceDiff} = require('../../utils/price-utils')
 const SubscriptionsSyncData = require('./subscriptions-sync-data')
 
@@ -170,6 +171,15 @@ class SubscriptionProcessor {
                     )
                     eventsContainer.syncData[id] = {lastNotification: timestamp, lastPrice: price.toString()}
                     logger.debug({id, price: priceData.price, lastPrice, diff}, `Added event for subscription ${subscription.id}`)
+                    //log only, after the sync data: a failed record cannot stand between a notification and its state
+                    logSubscriptionPrice({
+                        contractId: this.contractId,
+                        subscriptionId: id,
+                        timestamp,
+                        price,
+                        calculated: priceData.price,
+                        trail: priceData.trail
+                    })
                 }
             } catch (err) {
                 logger.error({err}, `Error processing subscription ${subscription.id}`)

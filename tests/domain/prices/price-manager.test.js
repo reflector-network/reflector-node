@@ -114,6 +114,20 @@ function feedPerNodeTradesData(key, assetsMap, timestamps, tradesFnPerNode) {
 }
 
 /**
+ * Binance agrees in both minutes; bybit agrees in minute 5 only, every node has its own figure in minute 4
+ * @param {number} nodeIdx - node index
+ * @param {number} assetIndex - asset index
+ * @param {number} ts - minute
+ * @returns {object[]} one node's samples for one asset and minute
+ */
+function bybitNotAgreedInMinute4(nodeIdx, assetIndex, ts) {
+    return [
+        {volume: 100n, quoteVolume: 2n, source: 'binance'},
+        {volume: ts === 4 * minute ? 100n + BigInt(nodeIdx) : 100n, quoteVolume: 2n, source: 'bybit'}
+    ]
+}
+
+/**
  * One oracle on exchanges/USD makes the fixture key one this node reads, so peers register on arrival
  */
 function listFixtureKey() {
@@ -348,9 +362,9 @@ describe('which rule a source gets', () => {
         {volume: 102n, quoteVolume: 1n, source: 'c'}
     ]
 
-    function feed(dataSource, baseAsset, assets, tradesFn) {
+    function feed(dataSource, baseAsset, assets, tradesFn, feeder = feedTradesData) {
         container.settingsManager.config.contracts.set('contract1', {type: ContractTypes.ORACLE, contractId: 'contract1', dataSource, baseAsset, assets, decimals, timeframe: 2 * minute})
-        feedTradesData(`${dataSource}_${baseAsset.code}`, new AssetsMap(dataSource, baseAsset, assets), [4 * minute, 5 * minute], tradesFn)
+        feeder(`${dataSource}_${baseAsset.code}`, new AssetsMap(dataSource, baseAsset, assets), [4 * minute, 5 * minute], tradesFn)
     }
 
     test('exchanges: all dollars over all coins', async () => {
@@ -371,7 +385,7 @@ describe('which rule a source gets', () => {
 
     test('a Stellar source, with its one figure per asset, publishes the number the median gave', async () => {
         const baseAsset = new Asset(1, 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
-        feed('pubnet', baseAsset, [new Asset(1, 'XLM')], () => [{volume: 100n, quoteVolume: 2n, source: 'pubnet'}])
+        feed('pubnet', baseAsset, [new Asset(1, 'XLM')], () => [{volume: 100n, quoteVolume: 2n}])
         const {prices} = await getPricesForContract('contract1', 5 * minute)
         expect(prices).toEqual([5000000000000000n])
     })
@@ -386,6 +400,14 @@ describe('which rule a source gets', () => {
         expect(prices).toHaveLength(2)
         expect(trail[0]).toBeNull()
         expect(trail[1]).toMatchObject({asset: 'BTC'})
+    })
+
+    test('a trail entry names the exchanges the nodes did not agree on', async () => {
+        feed('exchanges', new Asset(2, 'USD'), [new Asset(2, 'BTC')], bybitNotAgreedInMinute4, feedPerNodeTradesData)
+        const {trail} = await getPricesForContract('contract1', 5 * minute)
+        expect(trail[0].notAgreed).toEqual([{source: 'bybit', minutes: 1}])
+        //bybit's figure of minute 5 only
+        expect(trail[0].sources.find(s => s.source === 'bybit')).toMatchObject({volume: 100n})
     })
 })
 
@@ -491,6 +513,78 @@ describe('getConcensusData', () => {
         const result = await getConcensusData('exchanges', baseAsset, assets, 3 * minute, minute)
         expect(result).toEqual([])
     })
+
+    test('reports the exchanges this node held but the nodes did not agree on', async () => {
+        const assets = [new Asset(2, 'BTC')]
+        const baseAsset = new Asset(2, 'USD')
+        feedPerNodeTradesData('exchanges_USD', new AssetsMap('exchanges', baseAsset, assets), [4 * minute, 5 * minute], (nodeIdx, assetIndex, ts) => [
+            {volume: 100n, quoteVolume: 2n, source: 'binance'},
+            //bybit: every node has its own figure in minute 4 and the same one in minute 5
+            {volume: ts === 4 * minute ? 100n + BigInt(nodeIdx) : 100n, quoteVolume: 2n, source: 'bybit'}
+        ])
+        const report = {}
+        const data = await getConcensusData('exchanges', baseAsset, assets, 5 * minute, 2 * minute, report)
+        expect(report.notAgreed).toEqual([[{source: 'bybit', minutes: 1}]])
+        expect(data.map(minuteData => minuteData[0].map(sample => sample.source))).toEqual([['binance'], ['binance', 'bybit']])
+    })
+
+    test('when nothing is agreed, every sample with volume this node held is reported, by name', async () => {
+        const assets = [new Asset(2, 'BTC')]
+        const baseAsset = new Asset(2, 'USD')
+        feedPerNodeTradesData('exchanges_USD', new AssetsMap('exchanges', baseAsset, assets), [4 * minute, 5 * minute], (nodeIdx) => [
+            {volume: 100n + BigInt(nodeIdx), quoteVolume: 2n, source: 'kraken'},
+            {volume: 100n + BigInt(nodeIdx), quoteVolume: 2n, source: 'binance'},
+            //agreed by everyone, but without volume it is not held
+            {volume: 0n, quoteVolume: 0n, source: 'okx'}
+        ])
+        const report = {}
+        const data = await getConcensusData('exchanges', baseAsset, assets, 5 * minute, 2 * minute, report)
+        expect(data).toEqual([])
+        expect(report.notAgreed).toEqual([[{source: 'binance', minutes: 2}, {source: 'kraken', minutes: 2}]])
+    })
+
+    test('a minute without a majority still counts what this node held, and an asset without anything gets an empty list', async () => {
+        jest.useFakeTimers({now: 6 * minute})
+        const tm = new TradesManager()
+        container.tradesManager = tm
+        //only this node holds a row: no minute reaches a majority of 2
+        tm.getTradesData = jest.fn().mockResolvedValue(new Map([
+            ['node1', [[{volume: 100n, quoteVolume: 2n, source: 'binance'}], []]]
+        ]))
+        const report = {}
+        const data = await getConcensusData('exchanges', new Asset(2, 'USD'), [new Asset(2, 'BTC'), new Asset(2, 'ETH')], 3 * minute, 2 * minute, report)
+        expect(data).toEqual([])
+        expect(report.notAgreed).toEqual([[{source: 'binance', minutes: 2}], []])
+    })
+
+    test('when the log-only count throws, the data is the same as without a report and a warning is written', async () => {
+        jest.useFakeTimers({now: 6 * minute})
+        const tm = new TradesManager()
+        container.tradesManager = tm
+        const args = ['exchanges', new Asset(2, 'USD'), [new Asset(2, 'BTC')], 3 * minute, 2 * minute]
+        const rows = () => [[{volume: 100n, quoteVolume: 2n, source: 'binance'}]]
+        tm.getTradesData = jest.fn().mockResolvedValue(new Map(nodes.map(({pubkey}) => [pubkey, rows()])))
+        const withoutReport = await getConcensusData(...args)
+        expect(withoutReport).toHaveLength(2)
+
+        //this node's sample throws the first time its source is read: the count reads it before the consensus does
+        let reads = 0
+        const sample = {
+            volume: 100n,
+            quoteVolume: 2n,
+            get source() {
+                if (reads++ === 0)
+                    throw new Error('source unreadable')
+                return 'binance'
+            }
+        }
+        tm.getTradesData = jest.fn().mockResolvedValue(new Map([['node1', [[sample]]], ['node2', rows()], ['node3', rows()]]))
+        logger.warn.mockClear()
+        const report = {}
+        expect(await getConcensusData(...args, report)).toEqual(withoutReport)
+        expect(report).not.toHaveProperty('notAgreed')
+        expect(logger.warn).toHaveBeenCalledWith({msg: 'Price trail notAgreed failed', error: 'source unreadable'})
+    })
 })
 
 describe('getPricesForPair', () => {
@@ -579,6 +673,6 @@ describe('getPricesForPair', () => {
         expect(result.price).toBeGreaterThan(0n)
         expect(result.decimals).toBe(decimals)
         expect(result.trail.base).toEqual({fixed: true, asset: 'USD'})
-        expect(result.trail.quote).toMatchObject({asset: 'BTC', source: 'exchanges', rule: 'volume'})
+        expect(result.trail.quote).toMatchObject({asset: 'BTC', source: 'exchanges', rule: 'volume', notAgreed: []})
     })
 })
