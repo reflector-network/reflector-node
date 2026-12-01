@@ -90,6 +90,80 @@ function getMedianPrice(range) {
 }
 
 /**
+ * @typedef {Object} PriceSource
+ * @property {string} source - exchange
+ * @property {bigint} volume - its dollars
+ * @property {bigint} quoteVolume - its coins
+ * @property {bigint} price - its own price
+ * @property {number} share - its part of all the coins, in hundredths of a percent
+ * @property {boolean} voted - whether it voted for the median
+ * @property {boolean} kept - whether it is in the sum
+ */
+
+/**
+ * @typedef {Object} VolumeWeightedPrice
+ * @property {bigint} price - the price
+ * @property {bigint} median - median of the voters' own prices
+ * @property {'none'|'kept all'|'left out'|'cannot tell'} guard - what the 4% guard did
+ * @property {PriceSource[]} sources - the exchanges with dollars and coins, in the order given
+ */
+
+/**
+ * One price for an asset from every exchange's dollars and coins of the window: the 4% guard, then the sum.
+ * @param {{source: string, volume: bigint, quoteVolume: bigint}[]} samples - one per exchange: its dollars (volume)
+ * and its coins (quoteVolume), summed over the window
+ * @param {number} decimals - decimals of the price
+ * @returns {VolumeWeightedPrice}
+ */
+function getVolumeWeightedPrice(samples, decimals) {
+    //drop the exchanges without dollars or without coins
+    const usable = samples.filter(({volume, quoteVolume}) => volume !== 0n && quoteVolume !== 0n)
+    if (!usable.length)
+        return {price: 0n, median: 0n, guard: 'none', sources: []}
+    const allCoins = usable.reduce((sum, s) => sum + s.quoteVolume, 0n)
+    //every exchange votes
+    const sources = usable.map(({source, volume, quoteVolume}) => ({
+        source,
+        volume,
+        quoteVolume,
+        price: getVWAP(volume, quoteVolume, decimals),
+        share: Number(quoteVolume * 10000n / allCoins),
+        voted: true,
+        kept: true
+    }))
+    if (sources.length === 1)
+        return {price: sources[0].price, median: sources[0].price, guard: 'none', sources}
+
+    //median of the voters' own prices
+    const sorted = sources.filter(s => s.voted).map(s => s.price).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    const middle = sorted.length >> 1
+    const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2n
+
+    //an exchange is outside when it is more than 4% away from the median
+    const outside = sources.map(s => (s.price > median ? s.price - median : median - s.price) * 100n > median * 4n)
+    //when every voter is outside, nothing is left out
+    const cannotTell = sources.every((s, i) => !s.voted || outside[i])
+    let guard = cannotTell ? 'cannot tell' : 'kept all'
+    if (!cannotTell) {
+        sources.forEach((s, i) => {
+            if (outside[i]) {
+                s.kept = false
+                guard = 'left out'
+            }
+        })
+    }
+    let volume = 0n
+    let quoteVolume = 0n
+    for (const s of sources) {
+        if (!s.kept)
+            continue
+        volume += s.volume
+        quoteVolume += s.quoteVolume
+    }
+    return {price: getVWAP(volume, quoteVolume, decimals), median, guard, sources}
+}
+
+/**
  * @param {BigInt} oldPrice - old price
  * @param {BigInt} newPrice - new price
  * @returns {number} - unsigned diff in integer per-mille, the unit of beam asset thresholds and subscription thresholds
@@ -116,5 +190,6 @@ module.exports = {
     calcCrossPrice,
     getVWAP,
     getMedianPrice,
+    getVolumeWeightedPrice,
     getPriceDiff
 }
