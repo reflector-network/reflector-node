@@ -89,11 +89,13 @@ function getSampleSize(lastTimestemp, targetTimestamp) {
 }
 
 /**
- * The outer budget for one connector call. The exchanges connector builds one pair per asset and walks the pairs in
- * batches of batchSize, one batch per batchDelay at best, so a healthy fetch of a large map outlasts any fixed budget;
- * the map has no cap, because every subscription asset joins it. The margin covers market loading and one slow batch
+ * The outer budget for one connector call. The exchanges connector asks each exchange for one market per asset and
+ * walks the requests in batches of batchSize, one batch per batchDelay at best, so a healthy fetch of a large map
+ * outlasts any fixed budget; the map has no cap, because every subscription asset joins it. From 2.2.0 an exchange's
+ * queue starts with the rate markets its USDT and USDC amounts are converted with, at most two. They are not counted
+ * here: the margin covers them, market loading and one slow batch
  * @param {number} pairs - number of assets requested
- * @param {number} batchSize - pairs per batch, as the node passes it to the connector
+ * @param {number} batchSize - requests per batch, as the node passes it to the connector
  * @param {number} batchDelay - minimum milliseconds per batch, as the node passes it to the connector
  * @returns {number} budget in milliseconds, never below 90 s
  */
@@ -140,9 +142,12 @@ async function loadPriceData(dataSource, baseAsset, assets, from, count) {
     const start = Date.now()
     const requestOptions = normalizePriceDataFetchOptions(dataSource, baseAsset, assets, from, minute / 1000, count)
     //the node's own batching options, not the connector's defaults, decide how long a healthy fetch takes.
-    //reflector-exchanges-connector merges them over its defaults ({...defaultFetchOptions, ...options}, src/index.js
-    //in 2.1.1), so its batchSize 10 / batchDelay 2000 (src/index.js:48) never apply to this node, while its 45 s
-    //deadline does, and its getPairs (src/index.js:70-77) builds exactly one pair per requested asset
+    //reflector-exchanges-connector merges them over its defaults ({...defaultFetchOptions, ...options} in getPriceData,
+    //src/index.js in 2.2.0), so its batchSize 10 / batchDelay 2000 never apply to this node, while its 45 s deadline,
+    //its marketMode 'first' and its conversionSteps 1 do. Its getPairs builds exactly one pair per requested asset,
+    //and with 'first' a pair is one request to an exchange. An exchange gets up to two more, for its USDT and USDC
+    //rate markets, at the head of its queue; the question whether a rate market is tradable goes out beside that
+    //market's candle request and takes no batch slot
     const {batchSize, batchDelay} = requestOptions.options
     const priceFetchTimeout = getPriceFetchTimeout(requestOptions.assets.length, batchSize, batchDelay)
     //an answer after the budget is discarded by withDeadline: the caller has already failed this source for the tick,

@@ -166,12 +166,13 @@ while. Put it back once the exchange has recovered.
 1. Open `app.config.json` in the node's home directory. With Docker, that is the folder mounted at
    `/reflector-node/app/home`.
 2. In `dataSources`, set the `providers` of the `exchanges` entry to the exchanges to keep. Without a `providers` list
-   the node uses `binance`, `bybit`, `coinbase`, `kraken` and `okx`. For example, to leave out Kraken:
+   the node uses `binance`, `bybit`, `coinbase`, `kraken`, `okx`, `bitstamp`, `cryptocom`, `kucoin`, `bitget` and
+   `whitebit`. For example, to leave out Kraken:
    ```json
    "exchanges": {
      "type": "api",
      "name": "exchanges",
-     "providers": ["binance", "bybit", "coinbase", "okx"]
+     "providers": ["binance", "bybit", "coinbase", "okx", "bitstamp", "cryptocom", "kucoin", "bitget", "whitebit"]
    }
    ```
    If the entry already has a `providers` list, remove the exchange from it. Leave the rest of the file unchanged.
