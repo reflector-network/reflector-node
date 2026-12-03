@@ -104,18 +104,20 @@ function getMedianPrice(range) {
  * @typedef {Object} VolumeWeightedPrice
  * @property {bigint} price - the price
  * @property {bigint} median - median of the voters' own prices
- * @property {'none'|'kept all'|'left out'|'cannot tell'} guard - what the 4% guard did
+ * @property {'none'|'kept all'|'left out'|'cannot tell'} guard - what the guard did
  * @property {PriceSource[]} sources - the exchanges with dollars and coins, in the order given
  */
 
 /**
- * One price for an asset from every exchange's dollars and coins of the window: the 4% guard, then the sum.
+ * One price for an asset from every exchange's dollars and coins of the window: the guard, then the sum.
  * @param {{source: string, volume: bigint, quoteVolume: bigint}[]} samples - one per exchange: its dollars (volume)
  * and its coins (quoteVolume), summed over the window
  * @param {number} decimals - decimals of the price
+ * @param {number} [guardLimit] - how far an exchange's own price may be from the median before the guard leaves it
+ * out, in whole percent
  * @returns {VolumeWeightedPrice}
  */
-function getVolumeWeightedPrice(samples, decimals) {
+function getVolumeWeightedPrice(samples, decimals, guardLimit = 4) {
     //drop the exchanges without dollars or without coins
     const usable = samples.filter(({volume, quoteVolume}) => volume !== 0n && quoteVolume !== 0n)
     if (!usable.length)
@@ -139,8 +141,9 @@ function getVolumeWeightedPrice(samples, decimals) {
     const middle = sorted.length >> 1
     const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2n
 
-    //an exchange is outside when it is more than 4% away from the median
-    const outside = sources.map(s => (s.price > median ? s.price - median : median - s.price) * 100n > median * 4n)
+    //an exchange is outside when it is more than the limit away from the median
+    const limit = BigInt(guardLimit)
+    const outside = sources.map(s => (s.price > median ? s.price - median : median - s.price) * 100n > median * limit)
     //when every voter is outside, nothing is left out
     const cannotTell = sources.every((s, i) => !s.voted || outside[i])
     let guard = cannotTell ? 'cannot tell' : 'kept all'

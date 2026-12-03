@@ -375,6 +375,42 @@ describe('which rule a source gets', () => {
         expect(trail[0].sources.map(s => [s.source, s.volume, s.quoteVolume])).toEqual([['a', 600n, 6n], ['b', 202n, 2n], ['c', 204n, 2n]])
     })
 
+    //own prices 100, 100 and 110: the third is 10% from the median
+    const oneTenPercentOff = () => [
+        {volume: 300n, quoteVolume: 3n, source: 'a'},
+        {volume: 100n, quoteVolume: 1n, source: 'b'},
+        {volume: 110n, quoteVolume: 1n, source: 'c'}
+    ]
+
+    test('exchanges: the guard leaves out only beyond 15%', async () => {
+        feed('exchanges', new Asset(2, 'USD'), [new Asset(2, 'BTC')], oneTenPercentOff)
+        const {prices, trail} = await getPricesForContract('contract1', 5 * minute)
+        expect(prices).toEqual([10200000000000000n]) //over two minutes 1,020 dollars for 10 coins
+        expect(trail[0].guard).toBe('kept all')
+    })
+
+    //own prices 100, 100 and 116: the third is 16% from the median
+    const oneSixteenPercentOff = () => [
+        {volume: 300n, quoteVolume: 3n, source: 'a'},
+        {volume: 100n, quoteVolume: 1n, source: 'b'},
+        {volume: 116n, quoteVolume: 1n, source: 'c'}
+    ]
+
+    test('exchanges: an exchange more than 15% off is left out', async () => {
+        feed('exchanges', new Asset(2, 'USD'), [new Asset(2, 'BTC')], oneSixteenPercentOff)
+        const {prices, trail} = await getPricesForContract('contract1', 5 * minute)
+        expect(prices).toEqual([10000000000000000n]) //over two minutes 800 dollars for 8 coins, without c
+        expect(trail[0].guard).toBe('left out')
+    })
+
+    test('any other volume source keeps 4%', async () => {
+        const baseAsset = new Asset(1, 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
+        feed('pubnet', baseAsset, [new Asset(1, 'XLM')], oneTenPercentOff)
+        const {prices, trail} = await getPricesForContract('contract1', 5 * minute)
+        expect(prices).toEqual([10000000000000000n]) //over two minutes 800 dollars for 8 coins, without c
+        expect(trail[0].guard).toBe('left out')
+    })
+
     test('forex keeps the median', async () => {
         feed('forex', new Asset(2, 'USD'), [new Asset(2, 'EUR')], threeSources)
         const {prices, trail} = await getPricesForContract('contract1', 5 * minute)

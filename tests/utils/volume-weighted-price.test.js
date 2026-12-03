@@ -85,4 +85,16 @@ describe('the volume-weighted price', () => {
         expect(getVolumeWeightedPrice(samples([['a', 2n ** 60n, 2n ** 70n]]), decimals).price).toBe(getVWAP(2n ** 70n, 2n ** 60n, decimals))
         expect(getVolumeWeightedPrice(samples([['a', 2n ** 60n, 2n ** 70n]]), decimals).price).toBe(1024n * one)
     })
+
+    test('the limit is given in percent: 15 keeps what 4 leaves out, and is exact on both sides', () => {
+        const price = (third, limit) => getVolumeWeightedPrice(samples([['a', 1000000n, 1000000n], ['b', 1000000n, 1000000n], ['c', 1000000n, third]]), decimals, limit)
+        expect(kept(price(1050000n, 4))).not.toContain('c')
+        expect(price(1050000n, 15).guard).toBe('kept all')
+        expect(kept(price(1150000n, 15))).toContain('c')
+        expect(kept(price(1150001n, 15))).not.toContain('c')
+        expect(kept(price(850000n, 15))).toContain('c')
+        expect(kept(price(849999n, 15))).not.toContain('c')
+        expect(price(1160000n, 15).guard).toBe('left out')
+        expect(kept(price(1040001n))).not.toContain('c') //without a limit it is 4
+    })
 })

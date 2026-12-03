@@ -52,12 +52,12 @@ every node of that group computes from the same data.
 From the agreed figures, the price of an asset is calculated in one of two ways, depending on the data source:
 
 - **Exchanges and Stellar sources: all dollars over all coins.** Each exchange's dollars and coins are summed over the
-  round, and an exchange without dollars or without coins is left aside. The 4% guard then compares each exchange's
-  own price (its dollars over its coins) with a median of the exchanges' own prices, and leaves out an exchange more
-  than 4% away from it. When the exchanges are too far apart for the guard to tell which one is wrong, it leaves none
-  out. The price is the dollars of the exchanges that are kept divided by their coins, so an exchange counts by what
-  trades on it. A single exchange's own price is used as it is. A Stellar source hands the node one figure per asset,
-  so its price is that figure's own price.
+  round, and an exchange without dollars or without coins is left aside. The guard then compares each exchange's own
+  price (its dollars over its coins) with a median of the exchanges' own prices, and leaves out an exchange more than
+  15% away from it for the `exchanges` source and more than 4% away from it for a Stellar source. When the exchanges are
+  too far apart for the guard to tell which one is wrong, it leaves none out. The price is the dollars of the exchanges
+  that are kept divided by their coins, so an exchange counts by what trades on it. A single exchange's own price is
+  used as it is. A Stellar source hands the node one figure per asset, so its price is that figure's own price.
 - **Forex: the median.** A forex provider publishes a rate, not trades, so there is no volume to weigh by. The price is
   the median of the providers' rates. Rates more than 4% below that median, or 5% or more above it, are then left out.
   When some are left out and more than one rate remains, the median of the rest is the price; when no rate or one rate
@@ -97,9 +97,10 @@ A feed record has these fields:
     is not published.
   - `no price`: nothing was calculated and nothing is published.
 - `rule`: `volume` (all dollars over all coins) or `median` (forex).
-- `median`: for `volume`, the median the 4% guard compared with; for `median`, the price.
-- `guard`: what the 4% guard did. `none`: it did not run (one exchange or none, or forex, whose median leaves out its
-  own outliers). `kept all`: no exchange was left out. `left out`: at least one exchange was left out, see `kept`.
+- `median`: for `volume`, the median the guard compared with; for `median`, the price.
+- `guard`: what the guard did (it leaves out an exchange more than 15% from the median for `exchanges`, more than 4%
+  for a Stellar source). `none`: it did not run (one exchange or none, or forex, whose median leaves out its own
+  outliers). `kept all`: no exchange was left out. `left out`: at least one exchange was left out, see `kept`.
   `cannot tell`: the exchanges were too far apart to tell which one is wrong, so none was left out.
 - `exchanges`: one entry per exchange (for forex, per provider; for `volume`, only those with dollars and coins) with
   the agreed figures of the round: `source`, `volume`, `quoteVolume` and `price` (its own price, `volume` over

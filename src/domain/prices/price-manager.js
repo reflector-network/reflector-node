@@ -17,6 +17,14 @@ const {dissentLog} = require('./dissent-log')
 const medianSources = new Set(['forex'])
 
 /**
+ * How far an exchange's own price may be from the median, in whole percent, before the guard leaves it out, per data
+ * source; a source that is not here gets the default
+ * @type {Map<string, number>}
+ */
+const guardLimits = new Map([['exchanges', 15]])
+const defaultGuardLimit = 4
+
+/**
  * @typedef {Object} SourceSample
  * @property {string} source - provider
  * @property {bigint} volume - its dollars
@@ -47,7 +55,7 @@ const medianSources = new Set(['forex'])
  * @property {'median'|'volume'} rule - the rule that gave the price
  * @property {bigint} price - the price
  * @property {bigint} median - median of the providers' own prices
- * @property {string} guard - what the 4% guard did
+ * @property {string} guard - what the guard did
  * @property {object[]} sources - the providers with their volumes
  */
 
@@ -95,7 +103,7 @@ function calcPrice(tradesData, decimals, dataSource) {
             prices[i] = price
             details[i] = {rule: 'median', price, median: price, guard: 'none', sources}
         } else {
-            const detail = getVolumeWeightedPrice(samples, decimals)
+            const detail = getVolumeWeightedPrice(samples, decimals, guardLimits.get(dataSource) ?? defaultGuardLimit)
             prices[i] = detail.price
             details[i] = {rule: 'volume', ...detail}
         }
