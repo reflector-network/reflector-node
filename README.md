@@ -189,6 +189,20 @@ most nodes have made it.
 
 To put the exchange back, restore the previous `providers` list (or remove it) and restart the node.
 
+## Subscriptions
+
+The nodes serve a subscription only when the cluster config lists both of its sides: each side must name a data source
+that a price oracle or beam contract of the config reads, and an asset that such a contract lists or that is the base
+asset those contracts have. A Stellar asset counts in either form, `CODE:ISSUER` or contract id. An asset that has
+expired in its oracle still counts. A subscription that is not served
+gets no price, no notification and no daily charge, and each node writes `Subscription is not served` to its log once,
+with the reason. The subscriptions contract bills by the day since a subscription's last charge, so the first charge
+after a subscription starts to be served also covers the days before. The rule is described in
+[how it works](docs/how-it-works.md#which-subscriptions-are-served).
+
+`valid-symbols.json` is no longer read. A node that still has the file in its home directory logs a warning at boot;
+the file can be deleted.
+
 ## Admin Dashboard
 
 [Admin Dashboard](https://node-admin.reflector.network) is a GUI that simplifies common administrative tasks, monitoring, and management of Reflector nodes.  

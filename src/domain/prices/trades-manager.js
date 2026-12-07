@@ -1,8 +1,9 @@
-const {normalizeTimestamp, Asset, AssetType, ContractTypes, hasMajority, compareStrings} = require('@reflector/reflector-shared')
+const {normalizeTimestamp, ContractTypes, hasMajority, compareStrings} = require('@reflector/reflector-shared')
 const dataSourcesManager = require('../data-sources-manager')
 const logger = require('../../logger')
 const container = require('../container')
 const {getAllSubscriptions} = require('../subscriptions/subscriptions-data-manager')
+const {getServedAssets, resolveSide} = require('../subscriptions/served-assets')
 const nodesManager = require('../nodes/nodes-manager')
 const MessageTypes = require('../../ws-server/handlers/message-types')
 const wsConstants = require('../../ws-server/contstants')
@@ -91,7 +92,7 @@ function getSampleSize(lastTimestemp, targetTimestamp) {
 /**
  * The outer budget for one connector call. The exchanges connector asks each exchange for one market per asset and
  * walks the requests in batches of batchSize, one batch per batchDelay at best, so a healthy fetch of a large map
- * outlasts any fixed budget; the map has no cap, because every subscription asset joins it. From 2.2.0 an exchange's
+ * outlasts any fixed budget; the map grows with the assets the cluster config lists. From 2.2.0 an exchange's
  * queue starts with the rate markets its USDT and USDC amounts are converted with, at most two. They are not counted
  * here: the margin covers them, market loading and one slow batch
  * @param {number} pairs - number of assets requested
@@ -237,22 +238,6 @@ function hasNoGatewayRoute(source) {
     return Array.isArray(urls) && urls.length === 0
 }
 
-const baseExchangesAsset = new Asset(AssetType.OTHER, 'USD')
-const baseStellarAsset = new Asset(AssetType.STELLAR, 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
-
-function getSourceDefaultBaseAsset(source) {
-    switch (source) {
-        case 'exchanges':
-        case 'forex':
-            return baseExchangesAsset
-        case 'pubnet':
-        case 'testnet':
-            return baseStellarAsset
-        default:
-            return null
-    }
-}
-
 /**
  * @param {number} timestamp - tick timestamp used to evaluate asset expiry
  * @returns {AssetsMap[]}
@@ -271,21 +256,20 @@ function getAssetsMap(timestamp) {
         addAssetToMap(assetsMap, contract.dataSource, contract.baseAsset, settingsManager.getAssets(contract.contractId, timestamp))
     }
 
-    //push all subscriptions assets to the map
-    for (const subscription of getAllSubscriptions()) {
-
-        const baseAsset = getSourceDefaultBaseAsset(subscription.base.source)
-        const quoteBaseAsset = getSourceDefaultBaseAsset(subscription.quote.source)
-        if (!(baseAsset && quoteBaseAsset)) { //if the source is not supported
-            logger.debug({msg: 'Subscription source base asset(s) not found', subscriptionId: subscription.id.toString()})
-            continue
+    //push the assets of the subscriptions the config serves; the base asset of a source is priced as 1 and never fetched
+    const subscriptions = getAllSubscriptions()
+    if (subscriptions.length) {
+        const servedAssets = getServedAssets(settingsManager.config, source => dataSourcesManager.getNetwork(source))
+        for (const subscription of subscriptions) {
+            const sides = [resolveSide(servedAssets, subscription.base), resolveSide(servedAssets, subscription.quote)]
+            if (sides.includes(null))
+                continue
+            //each side is fetched as the asset the config holds, which getPricesForPair prices the same way
+            for (const {source, asset, baseAsset} of sides) {
+                if (asset !== baseAsset)
+                    addAssetToMap(assetsMap, source, baseAsset, [asset])
+            }
         }
-
-        if (!baseAsset.equals(subscription.base.asset)) //if the base asset is not the same as the default one
-            addAssetToMap(assetsMap, subscription.base.source, baseAsset, [subscription.base.asset])
-
-        if (!quoteBaseAsset.equals(subscription.quote.asset)) //if the quote asset is not the same as the default one
-            addAssetToMap(assetsMap, subscription.quote.source, quoteBaseAsset, [subscription.quote.asset])
     }
     return Array.from(assetsMap.values())
 }

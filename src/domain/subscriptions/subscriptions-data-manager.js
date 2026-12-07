@@ -13,14 +13,6 @@ const SubscriptionsSyncData = require('./subscriptions-sync-data')
 //how often one sender's rejected SYNC frames are logged at warn; the rest go to debug
 const rejectionWarnInterval = 10 * 60 * 1000
 
-let validSymbols = null
-function getValidSymbols() {
-    if (validSymbols === null) {
-        validSymbols = container.validSymbols || require('./valid-symbols.json')
-    }
-    return validSymbols
-}
-
 /**
  * @typedef {import('@reflector/reflector-shared').OracleConfig} OracleConfig
  */
@@ -42,7 +34,7 @@ function getValidSymbols() {
  * @property {number} heartbeat - heartbeat
  * @property {number} status - status
  * @property {BigInt} owner - owner
- * @property {{url: string}[]} webhook - webhook
+ * @property {{url: string}[]|null} webhook - webhook; null until the subscription is served and its webhook is decrypted
  * @property {any} rawWebhook - raw webhook
  */
 
@@ -71,21 +63,6 @@ function getNormalizedAsset(raw) {
         asset
     }
     return tickerAsset
-}
-
-/**
- * @param {SubscriptionAsset} assetInfo
- * @returns {boolean}
- */
-function isValidSymbol(assetInfo) {
-    const validSymbols = getValidSymbols()
-    const sourceValidSymbols = validSymbols[assetInfo.source]
-    if (sourceValidSymbols === '*')
-        return true
-    else if (!(sourceValidSymbols instanceof Array)) {
-        return false
-    }
-    return sourceValidSymbols.includes(assetInfo.asset.code)
 }
 
 /**
@@ -283,12 +260,11 @@ class SubscriptionContractManager {
     /**
      * Replaces the local subscriptions with the ones read from the contract
      * @param {any[]} rawData - raw subscriptions
-     * @return {Promise<void>}
      */
-    async __applySubscriptionsData(rawData) {
+    __applySubscriptionsData(rawData) {
         this.__subscriptions.clear()
         for (const raw of rawData)
-            await this.__setSubscription(raw)
+            this.__setSubscription(raw)
         logger.trace({msg: `Loaded subscriptions`, contract: this.contractId, count: this.__subscriptions.size})
         this.__isInitialized = true
     }
@@ -296,7 +272,7 @@ class SubscriptionContractManager {
     /**
      * @param {any} raw - raw subscription data
      */
-    async __setSubscription(raw) {
+    __setSubscription(raw) {
         try {
             if (!(raw && raw.status === 0)) {//only active subscriptions, raw can be null if the subscription was deleted
                 return
@@ -304,17 +280,11 @@ class SubscriptionContractManager {
             const base = getNormalizedAsset(raw.base)
             const quote = getNormalizedAsset(raw.quote)
 
-            if (!(isValidSymbol(base) && isValidSymbol(quote))) {
-                logger.warn({msg: 'Invalid symbol in subscription', subscriptionId: raw.id, contract: this.contractId, base: `${base.source}-${base.asset.code}`, quote: `${quote.source}-${quote.asset.code}`})
-                return
-            }
-
             if (!(dataSourceManager.has(base.source) && dataSourceManager.has(quote.source))) {//the source is not supported
                 logger.debug({msg: 'Subscription source(s) not supported', subscriptionId: raw.id, contract: this.contractId})
                 return
             }
 
-            const webhook = await getWebhook(raw.id, raw.webhook, this.contractId)
             const subscription = {
                 base,
                 quote,
@@ -325,7 +295,7 @@ class SubscriptionContractManager {
                 owner: raw.owner,
                 threshold: raw.threshold,
                 rawWebhook: raw.webhook,
-                webhook,
+                webhook: null, //decrypted by ensureWebhooksDecrypted once the subscription is served
                 heartbeat: raw.heartbeat
             }
             this.__subscriptions.set(subscription.id, subscription)
@@ -334,13 +304,17 @@ class SubscriptionContractManager {
         }
     }
 
-    async __ensureWebhooksDecrypted() {
-        for (const [id, subscription] of this.__subscriptions) {
+    /**
+     * Decrypts the webhooks of the given subscriptions that are not decrypted yet. A webhook that stays null (no
+     * cluster secret yet) is tried again the next time
+     * @param {Subscription[]} subscriptions - the subscriptions that are about to be served
+     * @return {Promise<void>}
+     */
+    async ensureWebhooksDecrypted(subscriptions) {
+        for (const subscription of subscriptions) {
             if (subscription.webhook !== null) //already decrypted
                 continue
-            //try to decrypt
-            const updatedWebhook = await getWebhook(id, subscription.rawWebhook, this.contractId)
-            subscription.webhook = updatedWebhook
+            subscription.webhook = await getWebhook(subscription.id, subscription.rawWebhook, this.contractId)
         }
     }
 
@@ -410,7 +384,7 @@ class SubscriptionContractManager {
         //fails partway applies nothing and the next tick starts it again
         const reload = read.isOutOfRange ? await this.__readFullReload(sorobanRpc, read.startLedger) : null
         if (reload) {
-            await this.__applySubscriptionsData(reload.rawSubscriptions)
+            this.__applySubscriptionsData(reload.rawSubscriptions)
             logger.debug({msg: 'Subscriptions data initialized', contract: this.contractId, count: this.__subscriptions.size})
         }
         const {events, lastLedger} = reload || read
@@ -429,7 +403,7 @@ class SubscriptionContractManager {
                             const [id, rawSubscription] = event.value
                             logger.debug({msg: 'Processing subscription event', subscriptionId: id, eventTopic, contract: this.contractId})
                             rawSubscription.id = id
-                            await this.__setSubscription(rawSubscription)
+                            this.__setSubscription(rawSubscription)
                         }
                         break
                     case 'suspended':
@@ -463,8 +437,6 @@ class SubscriptionContractManager {
             }
         }
 
-        //make sure that all webhooks are set
-        await this.__ensureWebhooksDecrypted()
         return !!reload
     }
 

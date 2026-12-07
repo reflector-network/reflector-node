@@ -8,6 +8,7 @@ const {dissentLog} = require('./dissent-log')
  * @typedef {import('./trades-manager').AssetTradeData} AssetTradeData
  * @typedef {import('./trades-manager').TimestampTradeData} TimestampTradeData
  * @typedef {import('@reflector/reflector-shared').Asset} Asset
+ * @typedef {import('../subscriptions/served-assets').ServedSide} ServedSide
  */
 
 /**
@@ -214,35 +215,26 @@ async function getPriceForAsset(source, baseAsset, asset, timestamp) {
 }
 
 /**
- * @param {string} baseSource - data source of the base side
- * @param {Asset} baseAsset - base side
- * @param {string} quoteSource - data source of the quote side
- * @param {Asset} quoteAsset - quote side
+ * Each side is priced against the base asset of its source, which the side carries (resolveSide in served-assets.js);
+ * the side that is the base asset counts as 1.
+ * @param {ServedSide} base - base side as the config serves it: {source, asset, baseAsset}
+ * @param {ServedSide} quote - quote side as the config serves it
  * @param {number} timestamp - current timestamp
  * @returns {Promise<PairPrice>}
  */
-async function getPricesForPair(baseSource, baseAsset, quoteSource, quoteAsset, timestamp) {
-    const {settingsManager} = container
-    const decimals = settingsManager.getDecimals()
-    //get default assets for the sources
-    const defaultBaseAsset = settingsManager.getBaseAsset(baseSource)
-    const defaultQuoteAsset = settingsManager.getBaseAsset(quoteSource)
+async function getPricesForPair(base, quote, timestamp) {
+    const decimals = container.settingsManager.getDecimals()
 
-    const {networkPassphrase} = container.settingsManager.getBlockchainConnectorSettings()
+    const getSidePrice = ({source, asset, baseAsset}) => (asset === baseAsset
+        ? {price: getPreciseValue(1n, decimals), decimals, trail: {fixed: true, asset: asset.code}}
+        : getPriceForAsset(source, baseAsset, asset, timestamp))
 
-    const isBaseAsset = (baseAsset, asset) => baseAsset.equals(asset, networkPassphrase)
-
-    const baseAssetPrice = isBaseAsset(defaultBaseAsset, baseAsset)
-        ? {price: getPreciseValue(1n, decimals), decimals, trail: {fixed: true, asset: baseAsset.code}}
-        : await getPriceForAsset(baseSource, defaultBaseAsset, baseAsset, timestamp)
-
-    const quoteAssetPrice = isBaseAsset(defaultQuoteAsset, quoteAsset)
-        ? {price: getPreciseValue(1n, decimals), decimals, trail: {fixed: true, asset: quoteAsset.code}}
-        : await getPriceForAsset(quoteSource, defaultQuoteAsset, quoteAsset, timestamp)
+    const baseAssetPrice = await getSidePrice(base)
+    const quoteAssetPrice = await getSidePrice(quote)
 
     const price = calcCrossPrice(quoteAssetPrice.price, baseAssetPrice.price, decimals)
     if (price === 0n)
-        logger.debug({msg: 'Price for pair not found', baseAsset: baseAsset.toString(), quoteAsset: quoteAsset.toString(), timestamp})
+        logger.debug({msg: 'Price for pair not found', baseAsset: base.asset.toString(), quoteAsset: quote.asset.toString(), timestamp})
     return {price, decimals, trail: {base: baseAssetPrice.trail, quote: quoteAssetPrice.trail}}
 }
 

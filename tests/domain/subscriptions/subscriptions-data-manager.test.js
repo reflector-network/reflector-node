@@ -2,15 +2,11 @@
 /*
  * Unit tests for SubscriptionContractManager and module-level helpers.
  *
- * Several getWebhook / __ensureWebhooksDecrypted tests pin the INTENDED
- * behavior of the recent refactor and currently fail against the live source
- * because the guard at src/domain/subscriptions/subscriptions-data-manager.js:89
- * is inverted (reads `if (clusterSecretObject) return null` — should read
- * `if (!clusterSecretObject) return null`). Each such test is tagged inline.
+ * A subscription is stored with `webhook: null` and nothing is decrypted when it is read. The webhook is decrypted
+ * by ensureWebhooksDecrypted, on request, for the subscriptions the caller gives it (the ones the config serves).
  */
 
 jest.mock('../../../src/domain/container', () => ({
-    validSymbols: {src: '*', strict: ['USD', 'EUR']},
     settingsManager: {
         clusterSecretObject: null,
         getBlockchainConnectorSettings: jest.fn(() => ({sorobanRpc: ['rpc']}))
@@ -70,12 +66,14 @@ const {
     getAllSubscriptions
 } = require('../../../src/domain/subscriptions/subscriptions-data-manager')
 
-//`getWebhook` is not exported; reach it through __setSubscription side effects,
-//which invoke it exactly once per raw subscription.
+//`getWebhook` is not exported; reach it through ensureWebhooksDecrypted, which invokes it once for each given
+//subscription whose webhook is still null.
 async function decryptThrough(manager, webhookBuffer) {
     const raw = makeRawSubscription({id: 1n, webhook: webhookBuffer})
     await manager.__setSubscription(raw)
     const stored = manager.__subscriptions.get(1n)
+    if (stored)
+        await manager.ensureWebhooksDecrypted([stored])
     return stored ? stored.webhook : undefined
 }
 
@@ -121,7 +119,7 @@ beforeEach(() => {
     }))
 })
 
-describe('getWebhook (exercised via __setSubscription)', () => {
+describe('getWebhook (exercised via ensureWebhooksDecrypted)', () => {
     test('key missing + non-empty buffer → returns null (defer)', async () => {
         container.settingsManager.clusterSecretObject = null
         const mgr = new SubscriptionContractManager('c1')
@@ -132,7 +130,7 @@ describe('getWebhook (exercised via __setSubscription)', () => {
 
     test('key missing + empty buffer → returns null (defer regardless of buffer)', async () => {
         //Under the flipped guard, an empty buffer still defers when the key is missing — simpler than
-        //reordering the checks, and harmless because __ensureWebhooksDecrypted will resolve it to []
+        //reordering the checks, and harmless because ensureWebhooksDecrypted will resolve it to []
         //on the next pass once the key lands.
         container.settingsManager.clusterSecretObject = null
         const mgr = new SubscriptionContractManager('c1')
@@ -262,13 +260,21 @@ describe('__setSubscription', () => {
         expect(mgr.__subscriptions.size).toBe(1)
     })
 
-    test('symbol not in allowlist → skipped', async () => {
+    test('an active subscription is kept whatever its symbols: the config decides at each tick whether it is served', async () => {
         const mgr = new SubscriptionContractManager('c1')
         await mgr.__setSubscription(makeRawSubscription({
-            base: {source: 'strict', asset: 'BTC'},  //strict allowlist is USD/EUR only
-            quote: {source: 'strict', asset: 'USD'}
+            base: {source: 'src', asset: 'NOSUCHCOIN'},
+            quote: {source: 'other', asset: 'ZZZ'}
         }))
-        expect(mgr.__subscriptions.size).toBe(0)
+        expect(mgr.__subscriptions.size).toBe(1)
+    })
+
+    test('nothing is decrypted when a subscription is read', async () => {
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
+        const mgr = new SubscriptionContractManager('c1')
+        await mgr.__setSubscription(makeRawSubscription({id: 9n}))
+        expect(mgr.__subscriptions.get(9n).webhook).toBeNull()
+        expect(decrypt).not.toHaveBeenCalled()
     })
 
     test('source not registered → skipped', async () => {
@@ -295,6 +301,8 @@ describe('__setSubscription', () => {
         expect(stored.heartbeat).toBe(10)
         expect(stored.lastCharge).toBe(Number(1_700_000n))
         expect(stored.rawWebhook).toBe(rawBuf)  //new field from the recent diff
+        expect(stored.webhook).toBeNull() //decrypted only once the subscription is served
+        await mgr.ensureWebhooksDecrypted([stored])
         expect(stored.webhook).toEqual([{url: 'https://a.example'}])
     })
 
@@ -320,7 +328,9 @@ describe('__setSubscription', () => {
     })
 })
 
-describe('__ensureWebhooksDecrypted', () => {
+describe('ensureWebhooksDecrypted', () => {
+    const all = mgr => [...mgr.__subscriptions.values()]
+
     function seed(mgr, entries) {
         for (const [id, data] of entries)
             mgr.__subscriptions.set(id, data)
@@ -333,7 +343,7 @@ describe('__ensureWebhooksDecrypted', () => {
             [1n, {webhook: [{url: 'https://a'}], rawWebhook: Buffer.from([1])}],
             [2n, {webhook: [], rawWebhook: Buffer.alloc(0)}]  //empty array is still decrypted (non-null)
         ])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         expect(decrypt).not.toHaveBeenCalled()
     })
 
@@ -343,7 +353,7 @@ describe('__ensureWebhooksDecrypted', () => {
         const mgr = new SubscriptionContractManager('c1')
         const rawBuf = Buffer.from([8, 8])
         seed(mgr, [[7n, {webhook: null, rawWebhook: rawBuf}]])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         const sub = mgr.__subscriptions.get(7n)
         expect(sub.webhook).toEqual([{url: 'https://a.example'}])
     })
@@ -352,7 +362,7 @@ describe('__ensureWebhooksDecrypted', () => {
         container.settingsManager.clusterSecretObject = null
         const mgr = new SubscriptionContractManager('c1')
         seed(mgr, [[7n, {webhook: null, rawWebhook: Buffer.from([9])}]])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         expect(mgr.__subscriptions.get(7n).webhook).toBeNull()
         expect(decrypt).not.toHaveBeenCalled()
     })
@@ -366,9 +376,23 @@ describe('__ensureWebhooksDecrypted', () => {
             [1n, {webhook: existing, rawWebhook: Buffer.from([1])}],
             [2n, {webhook: null, rawWebhook: Buffer.from([2])}]
         ])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         expect(mgr.__subscriptions.get(1n).webhook).toBe(existing)   //untouched
         expect(mgr.__subscriptions.get(2n).webhook).toEqual([{url: 'https://new.example'}])
+        expect(decrypt).toHaveBeenCalledTimes(1)
+    })
+
+    test('only the subscriptions it is given are decrypted', async () => {
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
+        decrypt.mockResolvedValue(new TextEncoder().encode('https://served.example'))
+        const mgr = new SubscriptionContractManager('c1')
+        seed(mgr, [
+            [1n, {id: 1n, webhook: null, rawWebhook: Buffer.from([1])}],
+            [2n, {id: 2n, webhook: null, rawWebhook: Buffer.from([2])}]
+        ])
+        await mgr.ensureWebhooksDecrypted([mgr.__subscriptions.get(1n)])
+        expect(mgr.__subscriptions.get(1n).webhook).toEqual([{url: 'https://served.example'}])
+        expect(mgr.__subscriptions.get(2n).webhook).toBeNull()
         expect(decrypt).toHaveBeenCalledTimes(1)
     })
 })
@@ -410,7 +434,7 @@ describe('processLastEvents', () => {
 
     test('created event → subscription added with id merged into rawSubscription', async () => {
         container.settingsManager.clusterSecretObject = {fake: 'key'}
-        decrypt.mockResolvedValue(new TextEncoder().encode(''))  //→ null webhook, still inserts with rawWebhook
+        decrypt.mockResolvedValue(new TextEncoder().encode(''))  //not called when the subscription is read; the webhook stays null
         const mgr = new SubscriptionContractManager('c1')
         mgr.__lastLedger = 500
         const rawSubscription = makeRawSubscription({id: undefined})
@@ -529,12 +553,17 @@ describe('processLastEvents', () => {
         expect(mgr.__subscriptions.has(16n)).toBe(false)
     })
 
-    test('__ensureWebhooksDecrypted is called exactly once at the end', async () => {
+    test('the events are applied without decrypting a webhook', async () => {
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
         const mgr = new SubscriptionContractManager('c1')
         mgr.__lastLedger = 500
-        const spy = jest.spyOn(mgr, '__ensureWebhooksDecrypted').mockResolvedValue(undefined)
+        getLastContractEvents.mockResolvedValue({
+            events: [makeEvent(['contract', 'created'], [77n, makeRawSubscription({id: undefined})])],
+            lastLedger: 600
+        })
         await mgr.processLastEvents()
-        expect(spy).toHaveBeenCalledTimes(1)
+        expect(mgr.__subscriptions.get(77n).webhook).toBeNull()
+        expect(decrypt).not.toHaveBeenCalled()
     })
 })
 

@@ -18,7 +18,6 @@ function fixture() {
     const oracleBase = {baseAsset: usd, timeframe: 300000, period: 86400000, fee: 10000000, dataSource: 'exchanges', feeConfig: {fee: '100', token}}
     return {
         decimals: 14,
-        baseAssets: {exchanges: usd},
         systemAccount: account(),
         priceHeartbeat: 600000,
         minDate: 0,

@@ -42,13 +42,6 @@ function setupContainer(pubkey) {
         },
         nodes: nodesMap,
         getDecimals: () => decimals,
-        getBaseAsset: (source) => {
-            if (source === 'exchanges' || source === 'forex')
-                return new Asset(2, 'USD')
-            if (source === 'pubnet' || source === 'testnet')
-                return new Asset(1, 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
-            throw new Error(`Unknown source: ${source}`)
-        },
         getBlockchainConnectorSettings: () => ({networkPassphrase: 'Test SDF Network ; September 2015'}),
         getContractConfig: (contractId) => container.settingsManager.config.contracts.get(contractId),
         getAssets: jest.fn((contractId) => {
@@ -635,9 +628,10 @@ describe('getPricesForPair', () => {
         tm.getTradesData = jest.fn().mockResolvedValue(new Map())
         container.tradesManager = tm
 
+        const usd = new Asset(2, 'USD')
         const result = await getPricesForPair(
-            'exchanges', new Asset(2, 'ETH'),
-            'exchanges', new Asset(2, 'BTC'),
+            {source: 'exchanges', asset: new Asset(2, 'ETH'), baseAsset: usd},
+            {source: 'exchanges', asset: new Asset(2, 'BTC'), baseAsset: usd},
             3 * minute
         )
 
@@ -658,8 +652,8 @@ describe('getPricesForPair', () => {
 
         //quote is USD which is the base asset for 'exchanges' — should use precise value 1
         const result = await getPricesForPair(
-            'exchanges', pairBase,
-            'exchanges', baseAsset,
+            {source: 'exchanges', asset: pairBase, baseAsset},
+            {source: 'exchanges', asset: baseAsset, baseAsset},
             timestamp
         )
 
@@ -681,7 +675,11 @@ describe('getPricesForPair', () => {
 
         //the quote side is USD, the forex base asset: its price is a fixed 1 (10^14). The cross price is quote / base:
         //10^14 * 10^14 / (101 * 10^14) = 10^14 / 101 = 990099009900 (integer division)
-        const result = await getPricesForPair('forex', eur, 'forex', usd, 3 * minute)
+        const result = await getPricesForPair(
+            {source: 'forex', asset: eur, baseAsset: usd},
+            {source: 'forex', asset: usd, baseAsset: usd},
+            3 * minute
+        )
 
         expect(result.trail.base).toMatchObject({asset: 'EUR', source: 'forex', rule: 'median', price: 10100000000000000n})
         expect(result.trail.quote).toEqual({fixed: true, asset: 'USD'})
@@ -701,8 +699,8 @@ describe('getPricesForPair', () => {
 
         //base is USD which is the base asset for 'exchanges' — should use precise value 1
         const result = await getPricesForPair(
-            'exchanges', baseAsset,
-            'exchanges', quoteAsset,
+            {source: 'exchanges', asset: baseAsset, baseAsset},
+            {source: 'exchanges', asset: quoteAsset, baseAsset},
             timestamp
         )
 
@@ -710,5 +708,24 @@ describe('getPricesForPair', () => {
         expect(result.decimals).toBe(decimals)
         expect(result.trail.base).toEqual({fixed: true, asset: 'USD'})
         expect(result.trail.quote).toMatchObject({asset: 'BTC', source: 'exchanges', rule: 'volume', notAgreed: []})
+    })
+
+    test('a side is priced against the base asset it carries, from the data fetched against that base asset', async () => {
+        const eur = new Asset(2, 'EUR')
+        const btc = new Asset(2, 'BTC')
+        //the oracle of the source is priced in EUR
+        container.settingsManager.config.contracts.get('oracle').baseAsset = eur
+        feedTradesData('exchanges_EUR', new AssetsMap('exchanges', eur, [btc]), [2 * minute, 3 * minute],
+            () => [{volume: 40000n * (10n ** 14n), quoteVolume: 10n ** 14n, source: 'binance'}])
+
+        const result = await getPricesForPair(
+            {source: 'exchanges', asset: eur, baseAsset: eur},
+            {source: 'exchanges', asset: btc, baseAsset: eur},
+            3 * minute
+        )
+
+        expect(result.trail.base).toEqual({fixed: true, asset: 'EUR'})
+        expect(result.trail.quote).toMatchObject({asset: 'BTC', source: 'exchanges', rule: 'volume', price: 40000n * (10n ** 14n)})
+        expect(result.price).toBe(40000n * (10n ** 14n))
     })
 })

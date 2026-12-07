@@ -14,7 +14,7 @@ const nodesManager = require('./nodes/nodes-manager')
 const container = require('./container')
 const dataSourceManager = require('./data-sources-manager')
 const statisticsManager = require('./statistics-manager')
-const {defaultDecimals, defaultBaseAssets} = require('./default-values')
+const {defaultDecimals} = require('./default-values')
 
 const appConfigPath = `${container.homeDir}/app.config.json`
 const gatewaysPath = `${container.homeDir}/gateways.json`
@@ -22,6 +22,8 @@ const clusterConfigPath = `${container.homeDir}/.config.json`
 const clusterPendingConfigPath = `${container.homeDir}/.pending.config.json`
 //where earlier releases stored a trace toggle: no longer read, a leftover file only gets a warning at boot
 const statePath = `${container.homeDir}/.state.json`
+//the symbol allowlist of earlier releases: no longer read, a leftover file only gets a warning at boot
+const validSymbolsPath = `${container.homeDir}/valid-symbols.json`
 
 /**
  * @typedef {import('@reflector/reflector-shared').Node} Node
@@ -134,6 +136,8 @@ class SettingsManager {
 
     async init() {
         this.__restrictHomeDir()
+        if (fs.existsSync(validSymbolsPath))
+            logger.warn({msg: 'valid-symbols.json is no longer read and can be deleted; subscriptions are served for the assets the cluster config lists'})
         //set app config
         if (!fs.existsSync(appConfigPath))
             throw new Error('Config file not found')
@@ -541,16 +545,6 @@ class SettingsManager {
 
     getOperators() {
         return [...this.config.nodes.keys()]
-    }
-
-    getBaseAsset(source) {
-        if (!source)
-            throw new Error('Source is required')
-        if (this.config.baseAssets?.has(source))
-            return this.config.baseAssets.get(source)
-        if (!defaultBaseAssets.has(source))
-            throw new Error(`Base asset not found for source: ${source}`)
-        return defaultBaseAssets.get(source)
     }
 
     /**

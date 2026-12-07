@@ -279,3 +279,23 @@ describe('the boot recovery path raises the CONFIG floor too', () => {
         expect(raise).toHaveBeenCalledWith(0) //no counted signature in this fixture
     })
 })
+
+describe('a valid-symbols.json left in the home directory', () => {
+    const leftoverWarning = {msg: 'valid-symbols.json is no longer read and can be deleted; subscriptions are served for the assets the cluster config lists'}
+
+    test('is ignored with a warning at boot and left as it is', async () => {
+        const content = '{"exchanges": ["BTC"], "forex": "*"}'
+        fs.writeFileSync(file('valid-symbols.json'), content)
+
+        await new SettingsManager().init()
+
+        expect(logger.warn).toHaveBeenCalledWith(leftoverWarning)
+        expect(fs.readFileSync(file('valid-symbols.json'), 'utf8')).toBe(content)
+    })
+
+    test('a home without the file gets no such warning', async () => {
+        await new SettingsManager().init()
+
+        expect(logger.warn).not.toHaveBeenCalledWith(leftoverWarning)
+    })
+})

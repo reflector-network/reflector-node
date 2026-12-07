@@ -258,12 +258,6 @@ function generateConfig(systemAccount, contractConfigs, nodes, wasmHash, minDate
 
     return {
         decimals: 14,
-        baseAssets: {
-            exchanges: {
-                type: 2,
-                code: 'USD'
-            }
-        },
         systemAccount,
         contracts: contractConfigs,
         wasmHash,

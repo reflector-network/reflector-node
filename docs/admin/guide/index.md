@@ -131,6 +131,10 @@ config whose signatures all predate the one the node already holds is refused as
 4. Schedule the update by setting the timestamp.
 5. Confirm the action. Notify other cluster node operators about the update and ask them to confirm it.
 
+Subscriptions follow the tracked assets. The nodes serve a subscription only when the cluster config lists both of its
+assets, so adding an asset starts serving the subscriptions on it once the update is applied, and removing one stops
+them. See [Which subscriptions are served](../../how-it-works.md#which-subscriptions-are-served).
+
 ### Updating history retention period
 
 1. Navigate to "Retention period" section.

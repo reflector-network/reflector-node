@@ -1,5 +1,5 @@
 /*eslint-disable no-undef */
-jest.mock('../../../src/domain/container', () => ({settingsManager: null, validSymbols: {src: '*'}}))
+jest.mock('../../../src/domain/container', () => ({settingsManager: null}))
 jest.mock('../../../src/domain/nodes/nodes-manager', () => ({broadcast: jest.fn(() => Promise.resolve()), sendTo: jest.fn()}))
 jest.mock('../../../src/domain/statistics-manager', () => ({
     setLastProcessedTimestamp: jest.fn(),
@@ -105,7 +105,13 @@ beforeEach(() => {
     const keypair = Keypair.random()
     container.settingsManager = {
         appConfig: {keypair, publicKey: keypair.publicKey()},
-        config: {nodes: new Map([[keypair.publicKey(), {pubkey: keypair.publicKey()}]])},
+        config: {
+            nodes: new Map([[keypair.publicKey(), {pubkey: keypair.publicKey()}]]),
+            //an oracle of the source `src` lists BTC, and USD is that source's base asset, so both subscriptions are served
+            contracts: new Map([['oracle', {
+                contractId: 'oracle', type: 'oracle', dataSource: 'src', baseAsset: new shared.Asset(2, 'USD'), assets: [new shared.Asset(2, 'BTC')]
+            }]])
+        },
         clusterSecretObject: null,
         getContractConfig: () => ({contractId: CONTRACT_ID, admin: keypair.publicKey(), fee: 100}),
         getBlockchainConnectorSettings: () => ({networkPassphrase: 'Test SDF Network ; September 2015', sorobanRpc: ['http://rpc.invalid']})

@@ -1,6 +1,5 @@
 /*eslint-disable no-undef */
 jest.mock('../../../src/domain/container', () => ({
-    validSymbols: {src: '*'},
     settingsManager: {
         clusterSecretObject: null,
         getBlockchainConnectorSettings: () => ({sorobanRpc: ['rpc']})

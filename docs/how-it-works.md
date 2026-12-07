@@ -69,6 +69,36 @@ exchanges connector, before the nodes exchange the figures: see the
 
 Subscriptions use the same calculation over the last minute, where an oracle feed uses its whole round.
 
+### Which subscriptions are served
+
+Anyone can create a subscription on any pair of symbols. The nodes serve it, which means they price it, notify its
+webhook and charge it, only when the cluster config lists both of its sides:
+
+- A side, base or quote, names a data source and an asset. It is served when at least one price oracle or beam
+  contract of the config reads that data source, and the asset is either listed by such a contract or is the base
+  asset those contracts have.
+- The base asset of a source is the one its oracles and beams have, and each side is priced against it. When the
+  oracles of one source have different base assets, no subscription on that source is served: a pair is priced by
+  dividing two prices, which only works against one base asset.
+- An asset that has expired in its oracle is still listed. A subscription on it keeps working, and the nodes go on
+  fetching the asset for as long as a served subscription uses it.
+- A Stellar asset can be written as `CODE:ISSUER` or as its contract id, and a subscription is served in either form.
+  It is priced from the data of the asset as the config lists it, and its notifications name the asset as the
+  subscriber wrote it.
+- The nodes read the rule from the config they run, at every round. An update that adds an asset starts serving the
+  subscriptions on it within a round or two, and one that removes an asset stops them the same way: the nodes apply an
+  update when its transaction lands, so the round at the switch can fail to reach a majority.
+- A served subscription gets its first notification in the first round that has a price for its pair. Until then it
+  is not notified, also when its heartbeat is due, and it is charged like any served subscription.
+- A subscription that is not served gets no price, no notification and no daily charge, and the nodes fetch nothing
+  for it. So the number of subscriptions does not change how much a node fetches. Each node logs
+  `Subscription is not served` once, with the side and the reason.
+
+Every node on the same config that has all the data sources the config's oracles read serves the same subscriptions, so
+their subscription transactions match. A node that lacks one of those data sources keeps no subscription on it, and its
+subscription transaction differs whenever such a subscription fires or is due. The subscriptions contract bills by the day since a
+subscription's last charge, so the first charge after a subscription starts to be served also covers the days before.
+
 ### Reading the price trail
 
 Any price a node publishes can be traced from its own log. For an oracle feed, a node writes one record per active

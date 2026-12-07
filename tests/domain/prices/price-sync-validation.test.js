@@ -262,8 +262,8 @@ describe('addSyncData validation', () => {
     }
 
     test('a map public subscriptions have grown past any fixed asset count is accepted', () => {
-        //getAssetsMap appends both codes of every forex subscription to forex_USD, and valid-symbols.json lets any
-        //forex code through, so a thousand subscriptions make an honest map of two thousand and two assets
+        //a node of an earlier release appends both codes of every forex subscription to forex_USD, so a thousand
+        //subscriptions make an honest map of two thousand and two assets
         const fxMap = new AssetsMap('forex', new Asset(2, 'USD'), [new Asset(2, 'EUR'), new Asset(2, 'GBP')])
         for (let i = 0; i < 1000; i++)
             fxMap.push([new Asset(2, `B${i}`), new Asset(2, `Q${i}`)])
