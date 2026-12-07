@@ -134,6 +134,35 @@ describe('flow', () => {
         expect(ctx.submitted).toEqual([])
     })
 
+    test('approveCurrent votes for the applied config with the timestamp the orchestrator stored', async () => {
+        const ctx = context(() => ({
+            currentConfig: item(raw(1), {timestamp: 1_800_000_120_000}),
+            pendingConfig: item(raw(9), {status: 'pending', timestamp: 1_800_000_999_000})
+        }))
+        const options = []
+        const original = ctx.orch.submit
+        ctx.orch.submit = (keypair, next, submitOptions) => {
+            options.push(submitOptions)
+            return original(keypair, next, submitOptions)
+        }
+
+        await flow.approveCurrent(ctx, env.keys[2])
+
+        expect(ctx.submitted).toEqual([{pubkey: env.keys[2].publicKey(), v: 1, rejected: false}])
+        expect(options).toEqual([{timestamp: 1_800_000_120_000}])
+    })
+
+    test('approveCurrent sends nothing when the key already approved the applied config', async () => {
+        const pubkey = env.keys[2].publicKey()
+        const approved = context(() => ({currentConfig: item(raw(1), {signatures: [{pubkey}]}), pendingConfig: null}))
+        await flow.approveCurrent(approved, env.keys[2])
+        expect(approved.submitted).toEqual([])
+
+        const rejected = context(() => ({currentConfig: item(raw(1), {signatures: [{pubkey, rejected: true}]}), pendingConfig: null}))
+        await flow.approveCurrent(rejected, env.keys[2])
+        expect(rejected.submitted).toEqual([{pubkey, v: 1, rejected: false}])
+    })
+
     test('price transactions are read from the contract admin account', async () => {
         const ctx = context(() => null)
         const calls = []

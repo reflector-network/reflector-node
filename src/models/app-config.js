@@ -2,7 +2,6 @@ const {Keypair, StrKey} = require('@stellar/stellar-sdk')
 const {IssuesContainer, mapToPlainObject} = require('@reflector/reflector-shared')
 const logger = require('../logger')
 const DataSource = require('./data-source')
-const configHashPattern = /^[0-9a-fA-F]{64}$/
 //STATISTICS_REQUEST is unsigned and a node trusts whatever answers on this url, so TLS is what authenticates the
 //orchestrator. Plain http and ws are accepted too, for a local or staging cluster without a certificate, with a warning
 //when the host is not this machine: the orchestrator then reaches the node, cluster secret included, unencrypted
@@ -34,7 +33,8 @@ class AppConfig extends IssuesContainer {
         this.__assignPort(config.port)
         if (config.trace !== undefined)
             logger.warn({msg: 'trace is no longer read; the node always logs at trace level'})
-        this.__assignClusterConfigHash(config.clusterConfigHash)
+        if (config.clusterConfigHash !== undefined)
+            logger.warn({msg: 'clusterConfigHash is no longer read; a node takes a config only with the approval of its operator'})
     }
 
     /**
@@ -66,13 +66,6 @@ class AppConfig extends IssuesContainer {
      * @type {string}
      */
     orchestratorUrl
-
-    /**
-     * Hash of the cluster config this node is allowed to adopt when it holds none yet. Optional: absent means no
-     * anchor, which only matters at bootstrap, where the node then needs its own accepting signature instead
-     * @type {string}
-     */
-    clusterConfigHash
 
     __assignKeypair(secret) {
         try {
@@ -141,25 +134,12 @@ class AppConfig extends IssuesContainer {
         }
     }
 
-    __assignClusterConfigHash(clusterConfigHash) {
-        try {
-            if (!clusterConfigHash)
-                return
-            if (typeof clusterConfigHash !== 'string' || !configHashPattern.test(clusterConfigHash))
-                throw new Error('Cluster config hash must be 64 hex characters')
-            this.clusterConfigHash = clusterConfigHash.toLowerCase()
-        } catch (e) {
-            this.__addIssue(`clusterConfigHash: ${e.message}`)
-        }
-    }
-
     toPlainObject() {
         return {
             dataSources: mapToPlainObject(this.dataSources),
             handshakeTimeout: this.handshakeTimeout,
             secret: this.secret,
             orchestratorUrl: this.orchestratorUrl,
-            clusterConfigHash: this.clusterConfigHash,
             port: this.port
         }
     }

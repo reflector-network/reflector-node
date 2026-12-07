@@ -161,13 +161,57 @@ describe('SettingsManager boot with a pending config it cannot use', () => {
 
     test('a valid pending update is still scheduled', async () => {
         storeCurrent(14)
-        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: rawConfig(15), signatures: [], timestamp: 1}))
+        const raw = rawConfig(15)
+        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: raw, signatures: [sign(raw, kps[0], 5_000)], timestamp: 1}))
         const manager = new SettingsManager()
 
         await manager.init()
 
         expect(manager.pendingConfig.config.decimals).toBe(15)
         expect(fs.existsSync(file('.pending.config.json.corrupt'))).toBe(false)
+    })
+})
+
+describe('SettingsManager boot with a stored update its operator did not approve', () => {
+    const raw = rawConfig(15)
+    const forgedOwn = {pubkey: kps[0].publicKey(), nonce: 9_000, signature: 'ab'.repeat(64)}
+
+    test.each([
+        ['no signature of this node', [sign(raw, kps[1], 5_000), sign(raw, kps[2], 6_000)]],
+        ['an entry under this node\'s key that does not verify', [sign(raw, kps[1], 5_000), sign(raw, kps[2], 6_000), forgedOwn]]
+    ])('an update stored with %s is removed and the node boots on its current config', async (_, signatures) => {
+        storeCurrent(14)
+        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: raw, signatures, timestamp: 1}))
+        nonceManager.setNonce.mockClear()
+        const manager = new SettingsManager()
+
+        await manager.init()
+
+        expect(manager.pendingConfig).toBeFalsy()
+        expect(manager.config.decimals).toBe(14)
+        expect(fs.existsSync(file('.pending.config.json'))).toBe(false)
+        expect(fs.existsSync(file('.pending.config.json.corrupt'))).toBe(false)
+        expect(nonceManager.setNonce).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({hash: new Config(raw).getHash()}))
+    })
+
+    test('an update that carries this node\'s approval is kept although the current config\'s node set does not list this node', async () => {
+        const others = {}
+        const otherKeys = [kps[1], kps[2], Keypair.random()]
+        otherKeys.forEach((kp, i) => {
+            others[kp.publicKey()] = {pubkey: kp.publicKey(), url: `ws://127.0.0.1:301${i}`, domain: `n${i}.example.com`}
+        })
+        const current = {...rawConfig(14), nodes: others}
+        fs.writeFileSync(file('.config.json'), JSON.stringify(new Config(current).toPlainObject()))
+        const signatures = [sign(raw, kps[0], 5_000), sign(raw, kps[1], 6_000), sign(raw, kps[2], 7_000)]
+        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: raw, signatures, timestamp: 1}))
+        const manager = new SettingsManager()
+
+        await manager.init()
+
+        expect(manager.config.nodes.has(kps[0].publicKey())).toBe(false)
+        expect(manager.pendingConfig.config.decimals).toBe(15)
+        expect(fs.existsSync(file('.pending.config.json'))).toBe(true)
     })
 })
 

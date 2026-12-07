@@ -27,17 +27,20 @@ function entryOf(home) {
 }
 
 /**
- * Starts a node that joins through the config hash anchor, with no stored config of its own
+ * Starts a node that joins with no stored config of its own. A node adopts a config only when its own operator
+ * approved it (counted by the node's own key) and a majority did; a joining node holds no config, so the majority is
+ * that of the applied config's own node set. The operator approves first
  * @param {object} ctx - runner context
  * @param {object} home - node home
  * @param {string} hash - hash of the config that admits it
  */
 async function join(ctx, home, hash) {
     const appConfig = ctx.nodes.readAppConfig(home.index)
-    appConfig.clusterConfigHash = hash
+    delete appConfig.clusterConfigHash
     appConfig.orchestratorUrl = env.settings.orchestratorUrl
     ctx.nodes.writeAppConfig(home.index, appConfig)
     ctx.nodes.resetJoinState(home.index)
+    await flow.approveCurrent(ctx, home.keypair)
     await ctx.nodes.start(home.index)
     await flow.waitNodesOn(ctx, hash, {pubkeys: [home.pubkey], timeout: 6 * 60000})
 }

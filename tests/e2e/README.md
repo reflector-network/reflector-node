@@ -20,6 +20,11 @@ per scenario to `tests/e2e/reports/`.
   switches the token back, also when it fails.
 - S1 creates a subscription whose webhook is a new [webhook.site](https://webhook.site) endpoint: nodes refuse webhook
   urls on loopback and private addresses, so the endpoint must be public. The subscription is cancelled afterwards.
+- A node adopts a config only when its own operator approved it, and that approval counts by the node's own key. It
+  also needs the approvals of a majority: of the node set of the config the node holds or, for a joining node that
+  holds none, of the applied config's own node set. N1 and N3 approve the applied config with the joining node's key
+  before they start it; in G1 the node of the operator who did not vote holds a config, so it stays on it until its
+  operator approves the new one with its key.
 
 ## Commands
 

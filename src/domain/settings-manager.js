@@ -15,6 +15,7 @@ const container = require('./container')
 const dataSourceManager = require('./data-sources-manager')
 const statisticsManager = require('./statistics-manager')
 const {defaultDecimals} = require('./default-values')
+const {hasOwnApproval} = require('./own-approval')
 
 const appConfigPath = `${container.homeDir}/app.config.json`
 const gatewaysPath = `${container.homeDir}/gateways.json`
@@ -206,8 +207,10 @@ class SettingsManager {
     /**
      * Loads the stored pending update. Unlike the current config, a pending update is re-sent by the orchestrator while it
      * is still open and is verified again on arrival, so one that cannot be used is set aside and the node boots. The
-     * two cases set aside: a torn file, and a pending config equal to the current
-     * one, left when the process stopped between writing the applied config and removing the pending file
+     * three cases set aside: a torn file; a pending config equal to the current one, left when the process stopped
+     * between writing the applied config and removing the pending file; and a stored update that does not carry the
+     * approval of this node's operator, which is removed, because the orchestrator sends an update that is still pending
+     * again
      */
     __loadPendingConfig() {
         if (!fs.existsSync(clusterPendingConfigPath))
@@ -234,6 +237,13 @@ class SettingsManager {
             logger.info({msg: 'The stored pending config is the config this node already runs; removing it'})
             this.raisePendingConfigFloor(lowestNonce)
             this.raiseConfigFloor(lowestNonce)
+            this.clearPendingConfig()
+            return
+        }
+        if (this.config && !hasOwnApproval(clusterPendingConfig, this.appConfig.publicKey)) {
+            //stored by an earlier release, or before a node took an update only with its own operator's approval. It is
+            //not damaged, so it is deleted rather than moved aside; the orchestrator sends an update that is still pending
+            logger.warn({msg: 'The stored pending config does not carry the approval of the operator of this node; removing it', hash: clusterPendingConfig.config.getHash()})
             this.clearPendingConfig()
             return
         }

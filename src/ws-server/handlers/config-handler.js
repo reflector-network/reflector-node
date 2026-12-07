@@ -1,6 +1,7 @@
 const {ConfigEnvelope, hasMajority, getMajority} = require('@reflector/reflector-shared')
 const ChannelTypes = require('../channels/channel-types')
 const container = require('../../domain/container')
+const {hasOwnApproval} = require('../../domain/own-approval')
 const logger = require('../../logger')
 const nonceManager = require('../nonce-manager')
 const BaseHandler = require('./base-handler')
@@ -14,11 +15,30 @@ const BaseHandler = require('./base-handler')
 //later has failed on this node; a replayed clear can cancel nothing that could still run.
 const staleClearDelay = 60 * 60 * 1000
 
+//A warning, not an error: a node that stays behind because its operator has not approved the config is not at fault
+const missingApprovalMsg = 'Refusing the current config: the operator of this node has not approved it. Approve it in the admin dashboard'
+
+//What dropScheduledUpdate logs, for an update the orchestrator omitted and for one that arrived without this node's
+//approval: cleared on a genuine current config, cleared an hour past its switch time, or kept
+const dropMessages = {
+    omitted: {
+        cleared: 'Orchestrator reports no pending config, clearing the scheduled update',
+        stale: 'Orchestrator reports no pending config and the scheduled update is an hour past its switch time; clearing it although the current config echo does not verify',
+        kept: 'Orchestrator reports no pending config, but the current config echo does not verify; keeping the scheduled update'
+    },
+    withdrawn: {
+        cleared: 'The scheduled update arrived without the approval of the operator of this node; clearing it',
+        stale: 'The scheduled update arrived without the approval of the operator of this node and is an hour past its switch time; clearing it although the current config echo does not verify',
+        kept: 'The scheduled update arrived without the approval of the operator of this node, but the current config echo does not verify; keeping it'
+    }
+}
+
 /**
  * Public keys entitled to vote on an envelope: the CURRENT cluster's node set, not the envelope's own. A node the
  * proposal removes still votes on it; a node it adds must not. Before the first adoption the node has no cluster
- * config, so a current-config envelope is verified against its own node set - the bootstrap case, which carries no
- * weight on its own and is gated by isBootstrapAuthorized.
+ * config, so a current-config envelope is verified against its own node set - the bootstrap case. The envelope
+ * declares that set itself, so a majority of it proves nothing on its own: what the channel cannot produce is this
+ * node's own approval, which the handler requires for every config it adopts.
  * @param {ConfigEnvelope} envelope - envelope being verified
  * @param {boolean} allowBootstrap - true only for the current config
  * @returns {{allowed: string[], isBootstrap: boolean}} allowed signer public keys, empty when there is nothing to verify against
@@ -30,46 +50,6 @@ function getAllowedSigners(envelope, allowBootstrap) {
     if (!allowBootstrap)
         return {allowed: [], isBootstrap: false}
     return {allowed: [...envelope.config.nodes.keys()], isBootstrap: true}
-}
-
-/**
- * Whether the envelope is the config the operator pinned as clusterConfigHash in app.config.json. The operator is the
- * node's root of trust, so the pin alone authorises the first adoption: it needs no majority of the envelope's own node
- * set, which proves nothing at bootstrap, and a joining node could not meet one anyway when the change that admits it
- * was applied by a bare majority of the previous set - the only votes the orchestrator echoes.
- * @param {ConfigEnvelope} envelope - current config envelope
- * @returns {boolean} true when the envelope hash is the configured clusterConfigHash
- */
-function isAnchored(envelope) {
-    const {clusterConfigHash} = container.settingsManager.appConfig
-    return !!clusterConfigHash && clusterConfigHash === envelope.config.getHash()
-}
-
-/**
- * Decides whether a first cluster config that the operator did not pin may be adopted. A node with no config has
- * nothing but the envelope to verify against, and the envelope declares its own node set, so a majority of that set is
- * satisfied by construction - anyone holding the orchestrator channel can mint one. Without the clusterConfigHash anchor
- * (isAnchored) the first config must therefore carry something the channel cannot produce: an accepting signature from
- * this node's own key. A node joining an existing cluster cannot have signed the config that admits it, so the anchor
- * is the route for that case; an operator who has already signed the live config in the dashboard needs neither.
- * @param {ConfigEnvelope} envelope - current config envelope
- * @param {string[]} accepted - public keys whose accepting signature verified
- * @returns {boolean} true when the first config may be adopted
- */
-function isBootstrapAuthorized(envelope, accepted) {
-    const {clusterConfigHash, publicKey} = container.settingsManager.appConfig
-    const receivedHash = envelope.config.getHash()
-    if (accepted.includes(publicKey))
-        return true
-    logger.error({
-        msg: 'Refusing the first cluster config: it carries no accepting signature from this node and its hash is not '
-            + 'the clusterConfigHash configured in app.config.json. Either sign the current cluster config in the admin '
-            + 'dashboard, or set clusterConfigHash in app.config.json to the hash of the config this node must join and '
-            + 'restart. Confirm that hash out of band before trusting it - the value below comes from the channel.',
-        receivedHash,
-        configuredHash: clusterConfigHash || null
-    })
-    return false
 }
 
 /**
@@ -123,21 +103,29 @@ function countFreshSignatures(envelope, accepted, configFloor, ownVote) {
 }
 
 /**
- * Verifies an envelope with the shared verifier and decides whether this node adopts it. Adoption needs a majority of
- * the current node set to have signed an acceptance; this node's own vote is not required, because the
- * orchestrator strips rejected signatures and a node that rejected an applied config could otherwise never adopt it.
- * Signatures that do not verify, and signers outside the current node set, are logged and ignored rather than treated
- * as a veto. At bootstrap a config pinned by clusterConfigHash needs no majority, and one that is not pinned must also
- * satisfy isBootstrapAuthorized. In every state the counted signatures must not all predate the stored nonce, and once
- * a config is held a majority of the current node set must have signed at or after the CONFIG floor (countFreshSignatures).
+ * Verifies an envelope with the shared verifier and reports two things apart. It is genuine when a majority of the
+ * current node set signed an acceptance - at bootstrap, a majority of the envelope's own node set - and the replay
+ * floors hold: the counted signatures must not all predate the stored nonce, and once a config is held a majority of
+ * the current node set must have signed at or after the CONFIG floor (countFreshSignatures). Signatures that do not
+ * verify, and signers outside the node set, are logged and ignored rather than treated as a veto; this node's own
+ * approval is left out of that log when it counts. It carries this node's own approval when this node's own key made
+ * an accepting signature over this envelope's config that verifies, whether or not the node set it holds lists the key
+ * (hasOwnApproval). At bootstrap, with no config held, the approval counts only when the envelope's own node set lists
+ * this node. A rejection or an entry that does not verify is no approval, and the own key counts toward the majority
+ * only as a member of the node set it is verified against. The handler adopts or schedules a config only when both
+ * hold. A genuine current config alone authorises dropping a scheduled update; when the current config is the one this
+ * node runs and is not genuine, the update is dropped only once it is an hour past its switch time.
  * @param {ConfigEnvelope} configEnvelope - config envelope
  * @param {string} nonceType - nonce type from nonceManager.nonceTypes
  * @param {boolean} [allowBootstrap] - allow verification against the envelope's own node set when no config is loaded
- * @returns {{verified: boolean, nonce: number, lowestNonce: number}} nonce is the value to persist, or null to leave the
- * stored one alone; lowestNonce is the lowest nonce of the signatures that counted
+ * @returns {{genuine: boolean, ownApproval: boolean, notListed: boolean, nonce: (number|null), lowestNonce: number}}
+ * ownApproval is set once the signatures are verified, also for an envelope that is not genuine; notListed is true when
+ * an approval that verified was refused only because, at bootstrap, the envelope's own node set does not list this
+ * node; nonce is the value to persist, or null to leave the stored one alone; lowestNonce is the lowest nonce of the
+ * signatures that counted
  */
 function verifyConfig(configEnvelope, nonceType, allowBootstrap = false) {
-    const result = {verified: false, nonce: null, lowestNonce: 0}
+    const result = {genuine: false, ownApproval: false, notListed: false, nonce: null, lowestNonce: 0}
     if (!configEnvelope.config.isValid) {
         logger.error({msg: 'Config is not valid. Issues:', issues: configEnvelope.config.issuesString})
         return result
@@ -154,12 +142,22 @@ function verifyConfig(configEnvelope, nonceType, allowBootstrap = false) {
         logger.error({err, msg: 'Failed to verify config envelope signatures'})
         return result
     }
-    if (verification.invalid.length || verification.unknown.length)
-        logger.warn({msg: 'Config envelope carries signatures that do not count', invalid: verification.invalid, unknown: verification.unknown})
-    const anchored = isBootstrap && isAnchored(configEnvelope)
-    if (isBootstrap && !anchored && !isBootstrapAuthorized(configEnvelope, verification.accepted))
-        return result
-    if (!anchored && !hasMajority(allowedSigners.length, verification.accepted.length)) {
+    const {publicKey: currentPubkey} = container.settingsManager.appConfig
+    result.ownApproval = hasOwnApproval(configEnvelope, currentPubkey)
+    //at bootstrap the node set is the envelope's own, so the approval counts only when that set lists this node: the
+    //one config an operator approves that does not list their node is the config that removed it
+    if (result.ownApproval && isBootstrap && !allowedSigners.includes(currentPubkey)) {
+        logger.debug({msg: 'The config does not list this node: a node with no config does not take it, although its operator approved it', hash: configEnvelope.config.getHash()})
+        result.ownApproval = false
+        result.notListed = true
+    }
+    //an approval of this node's operator that counted is no stray signature, also when the node set does not list it
+    const unknown = result.ownApproval
+        ? verification.unknown.filter(pubkey => pubkey !== currentPubkey)
+        : verification.unknown
+    if (verification.invalid.length || unknown.length)
+        logger.warn({msg: 'Config envelope carries signatures that do not count', invalid: verification.invalid, unknown})
+    if (!hasMajority(allowedSigners.length, verification.accepted.length)) {
         logger.warn({
             msg: 'Config envelope has no majority of the current node set',
             nonceType,
@@ -184,11 +182,13 @@ function verifyConfig(configEnvelope, nonceType, allowBootstrap = false) {
         return result
     }
     const lowestNonce = getLowestAcceptedNonce(configEnvelope, verification.accepted)
-    const {publicKey: currentPubkey} = container.settingsManager.appConfig
-    //only a signature that verified may set this node's nonce: invalid entries are ignored rather than fatal, so an
-    //unverified own-key entry is anyone's to write, and a huge nonce in it would refuse every later envelope.
+    //only an own signature that counted - it verified, and the node set it was counted against lists this node - takes
+    //part in the guards below and may set this node's nonce: invalid entries are ignored rather than fatal, so an
+    //unverified own-key entry is anyone's to write, and a huge nonce in it would refuse every later envelope. This is
+    //not ownApproval, which also holds for an approval the node set does not list.
     //The envelope holds at most one entry per key, so the accepted key identifies the entry that verified
-    const ownSignature = verification.accepted.includes(currentPubkey)
+    const ownCounted = verification.accepted.includes(currentPubkey)
+    const ownSignature = ownCounted
         ? configEnvelope.signatures.find(s => s.pubkey === currentPubkey && !s.rejected)
         : null
     if (ownSignature && ownSignature.nonce < currentNonce) {
@@ -228,7 +228,7 @@ function verifyConfig(configEnvelope, nonceType, allowBootstrap = false) {
             : ownSignature.nonce
     }
     result.lowestNonce = lowestNonce
-    result.verified = true
+    result.genuine = true
     return result
 }
 
@@ -261,6 +261,40 @@ function dropAppliedPendingConfig(settingsManager) {
     settingsManager.clearPendingConfig()
 }
 
+/**
+ * Drops the scheduled update when the orchestrator omits it from a CONFIG message - a cancelled or expired update - or
+ * sends it without the approval of this node's operator - an approval withdrawn before the switch time. Own approval
+ * is needed to adopt a config, not to drop a scheduled update: the drop is authorised by a genuine current config in
+ * the same message. For the config this node runs that is the orchestrator's echo, which needs no approval of this
+ * node, or a node whose running config its operator never approved could drop nothing. When that echo is not genuine,
+ * the update is still dropped once it is an hour past its switch time, and kept until then.
+ * @param {object} settingsManager - settings manager holding the scheduled update
+ * @param {boolean} authorised - whether the current config in the message is genuine
+ * @param {boolean} isAlreadyApplied - whether that current config is the one this node runs
+ * @param {boolean} withdrawn - true when the update arrived without this node's approval, false when it was omitted
+ */
+function dropScheduledUpdate(settingsManager, authorised, isAlreadyApplied, withdrawn) {
+    const messages = withdrawn ? dropMessages.withdrawn : dropMessages.omitted
+    const {timestamp} = settingsManager.pendingConfig
+    const hash = settingsManager.pendingConfig.config.getHash()
+    if (authorised) {
+        logger.info({msg: messages.cleared, hash})
+        settingsManager.clearPendingConfig()
+        return
+    }
+    //An echo of the running config stops verifying for good after a node-set change applied by a bare majority of the
+    //old set, so a rejected update would otherwise be held - and retried, and block every later proposal - until
+    //operators add signatures. Dropping it is liveness only: it adopts nothing, and an honest orchestrator re-sends an
+    //update that is still PENDING on its next CONFIG message. The local clock is fine here because nothing it decides
+    //reaches a transaction payload
+    if (isAlreadyApplied && Date.now() > timestamp + staleClearDelay) {
+        logger.warn({msg: messages.stale, hash, timestamp})
+        settingsManager.clearPendingConfig()
+        return
+    }
+    logger.warn({msg: messages.kept, hash, timestamp})
+}
+
 class ConfigHandler extends BaseHandler {
 
     allowedChannelTypes = [ChannelTypes.ORCHESTRATOR]
@@ -290,18 +324,27 @@ class ConfigHandler extends BaseHandler {
         const heldHash = settingsManager.config?.getHash() || null
         const receivedHash = newCurrentConfig.config.getHash()
         const isAlreadyApplied = heldHash === receivedHash
-        //verified even when already applied: the pending clear below is authorised by exactly this result. In steady
-        //state the orchestrator echoes the config this node just applied, so skipping verification here would mean the
-        //clear normally runs with no signature check at all.
-        const configVerificationResult = verifyConfig(newCurrentConfig, nonceManager.nonceTypes.CONFIG, true)
-        if (!configVerificationResult.verified && !isAlreadyApplied) {
+        //verified even when already applied: a drop of the scheduled update below is authorised by exactly this result.
+        //In steady state the orchestrator echoes the config this node just applied, so skipping verification here would
+        //mean the drop normally runs with no signature check at all.
+        const current = verifyConfig(newCurrentConfig, nonceManager.nonceTypes.CONFIG, true)
+        if (!current.genuine && !isAlreadyApplied) {
             logger.warn({msg: 'Refusing the current config', receivedHash, heldHash})
             return //an unverified message must not touch the scheduled update either
+        }
+        //a genuine config the operator of this node has not approved is refused as well: the node keeps the config it
+        //runs, and the rest of the message is ignored - nothing is scheduled on top of it and nothing is dropped
+        if (!current.ownApproval && !isAlreadyApplied) {
+            if (current.notListed)
+                logger.warn({msg: 'Refusing the current config: it does not list this node', receivedHash})
+            else
+                logger.warn({msg: missingApprovalMsg, receivedHash, heldHash})
+            return
         }
         //an echo of the config this node already runs may fail verification for good: the orchestrator echoes the votes
         //cast by the node set the change was voted on, and after a node-set change applied by a bare majority of that
         //set they are no majority of the set now held. The pending envelope below carries its own majority check
-        //against the current set, so it is still verified on its own - only the clear stays gated on the echo
+        //against the current set, so it is still verified on its own - only the drop stays gated on the echo
         if (!isAlreadyApplied) {
             try {
                 //a proposal signed before the config this node now runs is a replay, whether or not this node voted,
@@ -310,11 +353,11 @@ class ConfigHandler extends BaseHandler {
                 //before setConfig writes the config: nothing on disk would raise them again if the process stopped
                 //between the two, while floors raised for a config that then fails to apply refuse only what a majority
                 //of the current set signed before it
-                settingsManager.raisePendingConfigFloor(configVerificationResult.lowestNonce)
-                settingsManager.raiseConfigFloor(configVerificationResult.lowestNonce)
+                settingsManager.raisePendingConfigFloor(current.lowestNonce)
+                settingsManager.raiseConfigFloor(current.lowestNonce)
                 //setConfig refuses a validator-set replacement that breaks continuity with the current one, so it can
                 //throw on a verified envelope; a failed adoption must leave the scheduled update alone
-                await settingsManager.setConfig(newCurrentConfig.config, configVerificationResult.nonce)
+                await settingsManager.setConfig(newCurrentConfig.config, current.nonce)
             } catch (err) {
                 logger.error({err, msg: 'Failed to apply the current config'})
                 return
@@ -333,46 +376,31 @@ class ConfigHandler extends BaseHandler {
                 logger.warn({msg: 'Pending config is scheduled before its signed minDate', timestamp: newPendingConfig.timestamp, minDate: newPendingConfig.config.minDate})
                 return
             }
-            const pendingConfigVerificationResult = verifyConfig(newPendingConfig, nonceManager.nonceTypes.PENDING_CONFIG)
-            if (pendingConfigVerificationResult.verified) {
+            const pending = verifyConfig(newPendingConfig, nonceManager.nonceTypes.PENDING_CONFIG)
+            const isHeldUpdate = settingsManager.pendingConfig?.config.getHash() === newPendingConfig.config.getHash()
+            if (pending.genuine && pending.ownApproval) {
                 try {
                     //setPendingConfig throws when an update is already scheduled or when the envelope carries no
                     //change at all; contained here so one bad frame cannot take the handler down. The expiration date
                     //travels beside the envelope, outside every signature, and ConfigEnvelope drops it: it is handed
                     //on raw, and setPendingConfig keeps it only if it is a usable date
-                    const {nonce} = pendingConfigVerificationResult
-                    settingsManager.setPendingConfig(newPendingConfig, nonce, true, pendingConfig.expirationDate)
+                    settingsManager.setPendingConfig(newPendingConfig, pending.nonce, true, pendingConfig.expirationDate)
                 } catch (err) {
                     logger.error({err, msg: 'Failed to schedule the pending config'})
                 }
+            } else if (isHeldUpdate && !pending.ownApproval) {
+                //the update this node holds, now without its operator's approval: withdrawn before the switch time
+                dropScheduledUpdate(settingsManager, current.genuine, isAlreadyApplied, true)
             } else {
-                logger.debug('Pending config is not verified')
+                //anything else changes nothing: the update this node holds stays when it arrives with this node's
+                //approval in a form that is not genuine, and when another update arrives
+                logger.debug(pending.genuine
+                    ? 'Pending config does not carry the approval of the operator of this node; not scheduling it'
+                    : 'Pending config is not verified')
             }
         } else if (settingsManager.pendingConfig) {
-            //the orchestrator signals a cancelled or expired update by omitting pendingConfig from a CONFIG message;
-            //only a message whose current config verified is allowed to drop the scheduled update
-            if (!configVerificationResult.verified) {
-                const {timestamp} = settingsManager.pendingConfig
-                const hash = settingsManager.pendingConfig.config.getHash()
-                //An echo of the running config stops verifying for good after a node-set change applied by a bare
-                //majority of the old set, so a rejected update would otherwise be held - and retried, and block every
-                //later proposal - until operators add signatures. Dropping it is liveness only: it adopts nothing, and
-                //an honest orchestrator re-sends an update that is still PENDING on its next CONFIG message. The local
-                //clock is fine here because nothing it decides reaches a transaction payload
-                if (isAlreadyApplied && Date.now() > timestamp + staleClearDelay) {
-                    logger.warn({msg: 'Orchestrator reports no pending config and the scheduled update is an hour past its switch time; clearing it although the current config echo does not verify', hash, timestamp})
-                    settingsManager.clearPendingConfig()
-                    return
-                }
-                logger.warn({
-                    msg: 'Orchestrator reports no pending config, but the current config echo does not verify; keeping the scheduled update',
-                    hash,
-                    timestamp
-                })
-                return
-            }
-            logger.info({msg: 'Orchestrator reports no pending config, clearing the scheduled update', hash: settingsManager.pendingConfig.config.getHash()})
-            settingsManager.clearPendingConfig()
+            //the orchestrator signals a cancelled or expired update by omitting pendingConfig from a CONFIG message
+            dropScheduledUpdate(settingsManager, current.genuine, isAlreadyApplied, false)
         }
     }
 }

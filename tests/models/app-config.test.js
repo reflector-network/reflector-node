@@ -17,27 +17,26 @@ function appConfig(overrides = {}) {
     })
 }
 
-describe('AppConfig.clusterConfigHash [NODE-F-01]', () => {
-    test('is absent when the operator did not pin one, and the config stays valid', () => {
+describe('AppConfig without clusterConfigHash', () => {
+    const logger = require('../../src/logger')
+
+    beforeEach(() => logger.warn.mockClear())
+
+    test('the setting is not part of the node config', () => {
         const config = appConfig()
         expect(config.isValid).toBe(true)
         expect(config.clusterConfigHash).toBeUndefined()
+        expect(config.toPlainObject()).not.toHaveProperty('clusterConfigHash')
+        expect(logger.warn).not.toHaveBeenCalled()
     })
 
-    test('accepts a 64 character hex hash and normalises its case', () => {
-        const config = appConfig({clusterConfigHash: hash.toUpperCase()})
+    test.each([hash, 'not-a-hash'])('an old config that still sets clusterConfigHash to %s boots, ignores it and says so once', value => {
+        const config = appConfig({clusterConfigHash: value})
         expect(config.isValid).toBe(true)
-        expect(config.clusterConfigHash).toBe(hash)
-    })
-
-    test('reports a malformed hash as an issue, which aborts boot', () => {
-        const config = appConfig({clusterConfigHash: 'not-a-hash'})
-        expect(config.isValid).toBe(false)
-        expect(config.issuesString).toContain('clusterConfigHash')
-    })
-
-    test('round-trips through toPlainObject', () => {
-        expect(appConfig({clusterConfigHash: hash}).toPlainObject().clusterConfigHash).toBe(hash)
+        expect(config.clusterConfigHash).toBeUndefined()
+        expect(config.toPlainObject()).not.toHaveProperty('clusterConfigHash')
+        expect(logger.warn).toHaveBeenCalledTimes(1)
+        expect(JSON.stringify(logger.warn.mock.calls[0])).toContain('clusterConfigHash is no longer read')
     })
 })
 

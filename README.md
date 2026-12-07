@@ -48,10 +48,10 @@ Where:
   alone and it sends the node the cluster secret. Any other scheme stops the node at boot. Prefer `https://` with no path: the Docker image derives promtail's log push URL from this value
   (mapping `wss://` to `https://` and keeping any path)
 - `handshakeTimeout` (number) - [optional] timeout to drop hanging incoming node connections
-- `clusterConfigHash` (string) - [optional] 64-character hex hash of the cluster config this node may adopt while it
-  holds none yet. Consulted only at that point; a node that already has a cluster config ignores it. Without it, a node
-  with no config adopts the first one only if that config carries this node's own signature — see
-  [the admin guide](docs/admin/guide/index.md#how-a-node-decides-to-trust-its-very-first-cluster-config)
+- `clusterConfigHash` - no longer read. A node takes a cluster config only when it carries the approval of its own
+  operator, by the node's own key, next to the approvals of a majority of the node set the node holds (for a node with no config: of the config's own node set) — see
+  [the admin guide](docs/admin/guide/index.md#how-a-node-decides-to-take-a-cluster-config). A node whose config still
+  has this setting logs a warning at boot and ignores it
  
 If you are joining the existing cluster, ask other node operators to share their basic config params, then override `secret` and data sources configuration parameters.
 

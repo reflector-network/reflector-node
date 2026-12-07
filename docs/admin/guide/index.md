@@ -65,45 +65,54 @@ download the config, as it might generate a new secret, not compatible with the 
    ![Sign Config](new-node-sign-config.jpg)  
 4. Your node should be up and running now.
 
-### How a node decides to trust its very first cluster config
+### How a node decides to take a cluster config
 
-A node that has never adopted a cluster config has nothing of its own to check an incoming one against, so it will not
-take the orchestrator's word for it. It adopts its first config only when one of the following holds.
+- A node takes a config from the orchestrator, as its current config or as a scheduled update, only when the config
+  carries your own approval next to the approvals of a majority of the node set your node holds. Signing in the
+  dashboard is the approval. Your approval counts by your node's own key, whether or not the config your node currently
+  holds lists that key.
+- Without your approval your node does not schedule the update, takes no part in its transaction and stays on its config
+  after the update lands. It can fall out of consensus wherever the two configs differ. To bring it back, approve the
+  current config in the dashboard; the node takes it at once, with no restart and no file to edit. While your node
+  stays on its config, it also takes no update, even one you approved. An approval of a running config cannot be taken
+  back; the way to undo it is a new update.
+- When you withdraw your approval before the switch time, your node drops the scheduled update. There is one exception.
+  While the current config does not carry the approvals of a majority of its own node set, your node cannot tell your
+  withdrawal from a message that merely leaves your approval out. That can be the state after a change of the node set
+  that a bare majority applied, also when it added or removed one node, and it lasts until enough operators of the new
+  set have approved the current config. In that state your node keeps the update and takes part in its transaction at
+  the switch time. If the update lands, your node runs the new config. Otherwise it drops the update an hour after the
+  switch time. A withdrawal reaches your node with the orchestrator's next message.
+- A joining node starts with no config. Its operator approves the applied config once the update that adds the node has
+  landed (step 3 above). The config must also carry the approvals of a majority of its own node set, so after a change
+  of the node set that a bare majority applied, the node waits until enough operators of the new set have approved.
+- A node that was removed and is added again, or whose key was replaced, still holds an older config. Its operator
+  approves the applied config in the same way, and the node takes it although the config it holds does not list its key.
+  No file has to be removed. For such a node the applied config must carry the approvals of a majority of the node set
+  of the config it still holds, as for any node that is behind. If the cluster has changed so far since the config your
+  node holds that this cannot be met, or that most of the nodes your node knows have left the cluster, stop the node,
+  remove `.config.json` and `.pending.config.json` from its home directory and start it again; it then takes its first
+  config as a new node does.
+- A new node with no config takes its first config when it carries its operator's approval and the approvals of a
+  majority of that config's own node set, and lists the node.
+- An update passed by a bare majority, for example 4 of 7, needs all four approving nodes up at the switch time and at
+  every round of whatever it changed, until another operator approves.
+- Before a change of the node set, collect the approvals of the operators who stay: an update that removes nodes whose
+  operators were among the few who approved it, or that adds more nodes than have approved, can leave the cluster
+  without rounds until enough operators approve the current config.
+- After an upgrade your node keeps the config it holds, also when you never approved it, and the dashboard asks for
+  the approval. A scheduled update stored without your approval is removed at boot.
+- `clusterConfigHash` in `app.config.json` is no longer read. A node whose config still has it logs a warning at boot
+  and ignores the value.
+- If you place a `.config.json` in the home directory yourself, the node loads and adopts it at startup with no network
+  involvement at all. If that file is present but fails validation the node stops with an error instead of continuing
+  as if it were a fresh install.
 
-- **The config carries your own signature.** This is what step 3 above produces, and it is the normal route: as soon as
-  you sign the live cluster config in the dashboard, the orchestrator pushes the config back to every node, your
-  signature is in it, and your node adopts it. Nothing else is needed.
-- **The config hash matches `clusterConfigHash` in `app.config.json`.** Use this when you want the node to come up
-  before you sign, or when you prefer to pin the exact config the node may join:
-  ```json
-  {
-    "secret": "SA5G...1DKG",
-    "clusterConfigHash": "9f2c…64 hex characters…1ab7",
-    "dataSources": { "...": {} }
-  }
-  ```
-  The hash is the `hash` field of `currentConfig` returned by the orchestrator's `GET /config` endpoint when called
-  with an authenticated node key, and it is also printed by the node itself (see below). `clusterConfigHash` is
-  optional; it is consulted only while the node holds no cluster config, and is ignored from then on. A malformed value
-  stops the node at startup with a config issue.
-- **You placed `.config.json` in the home directory yourself.** The node loads and adopts it at startup with no network
-  involvement at all. If that file is present but fails validation the node stops with an error instead of
-  continuing as if it were a fresh install.
-
-When none of these holds, the node logs an error naming both remedies together with the hash it received, for example:
+A node that refuses a current config only because its operator's approval is missing writes this line to its log, with the hash it received and the hash it holds:
 
 ```
-Refusing the first cluster config: it carries no accepting signature from this node and its hash is not the
-clusterConfigHash configured in app.config.json ... receivedHash=9f2c...1ab7 configuredHash=null
+Refusing the current config: the operator of this node has not approved it. Approve it in the admin dashboard
 ```
-
-Confirm that hash out of band — against `GET /config`, or with another operator — before copying it into
-`app.config.json`. It arrived over the same channel the check exists to constrain, so it is a convenience for finding
-the right value, not evidence that the value is right.
-
-This only ever affects a node with no config loaded. Once a node holds a cluster config, updates are adopted exactly as
-before: a majority of the *current* node set must have signed the new config, your own vote is not required, and a
-config whose signatures all predate the one the node already holds is refused as a rollback.
 
 ## Updating cluster settings
 

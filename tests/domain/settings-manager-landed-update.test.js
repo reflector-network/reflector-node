@@ -122,7 +122,7 @@ afterAll(() => {
 describe('SettingsManager keeps the pending config expiry beside the envelope', () => {
     test('a valid expiration date is kept, stored beside the envelope in the pending file, and survives a restart', async () => {
         const manager = await boot()
-        const envelope = new ConfigEnvelope(rawEnvelope(15, [5_000, 6_000]))
+        const envelope = new ConfigEnvelope(rawEnvelope(15, [5_000, 6_000, 7_000]))
 
         manager.setPendingConfig(envelope, null, true, T + 90_000)
 
@@ -140,7 +140,7 @@ describe('SettingsManager keeps the pending config expiry beside the envelope', 
 
     test('anything but a positive safe integer is ignored, and the file then carries no expiration date', async () => {
         const manager = await boot()
-        const envelope = new ConfigEnvelope(rawEnvelope(15, [5_000, 6_000]))
+        const envelope = new ConfigEnvelope(rawEnvelope(15, [5_000, 6_000, 7_000]))
         //'1e400' parses to Infinity, as a JSON 1e400 does
         const values = [String(T + 90_000), -5, 0, NaN, Number('1e400'), -Infinity, T + 0.5, null, undefined, {}, [T + 90_000], true]
         for (const value of values) {
@@ -159,7 +159,7 @@ describe('SettingsManager keeps the pending config expiry beside the envelope', 
         const manager = await boot()
         const handler = new ConfigHandler()
         const echo = rawEnvelope(14, [1_000, 1_000])
-        const held = rawEnvelope(15, [5_000, 6_000])
+        const held = rawEnvelope(15, [5_000, 6_000, 7_000])
 
         await handler.handle({}, {data: {currentConfig: echo, pendingConfig: {...held, expirationDate: T + 90_000}}})
         expect(manager.pendingExpirationDate).toBe(T + 90_000)
@@ -168,7 +168,7 @@ describe('SettingsManager keeps the pending config expiry beside the envelope', 
         expect(storedPending().expirationDate).toBe(T + 150_000)
 
         //another update while this one is held is refused, and does not touch its expiry
-        const other = rawEnvelope(16, [7_000, 8_000])
+        const other = rawEnvelope(16, [7_000, 8_000, 9_000])
         await handler.handle({}, {data: {currentConfig: echo, pendingConfig: {...other, expirationDate: T + 10_000}}})
         expect(manager.pendingConfig.config.getHash()).toBe(new Config(held.config).getHash())
         expect(manager.pendingExpirationDate).toBe(T + 150_000)
@@ -312,7 +312,7 @@ describe('applyPendingUpdate adopts the update that landed after the pending con
     test('a base config that changed during the round adopts nothing', async () => {
         const {manager, runner, setConfig} = await roundWith(async () => {
             //a majority adopted another config meanwhile (the orchestrator's current config moved)
-            await new ConfigHandler().handle({}, {data: {currentConfig: rawEnvelope(17, [3_000, 3_000])}})
+            await new ConfigHandler().handle({}, {data: {currentConfig: rawEnvelope(17, [3_000, 3_000, 3_000])}})
             expect(manager.config.decimals).toBe(17)
         })
 
