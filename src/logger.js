@@ -7,7 +7,6 @@ const {storage} = require('./async-storage')
 const {redactString, safeUrl} = require('./utils/log-redaction')
 
 const traceLevel = 'trace'
-const infoLevel = 'info'
 const logsDir = `${container.homeDir}/logs/`
 const metricsDir = `${logsDir}/metrics/`
 const MAX_LOG_FILE_SIZE = '2M'
@@ -173,35 +172,17 @@ const combinedLogStream = rfs.createStream('combined.log', rfsOptions)
 
 const streams = [
     {stream: errorLogStream, level: 'error'},
-    {stream: combinedLogStream, level: traceLevel, combined: true}
+    {stream: combinedLogStream, level: traceLevel}
 ]
 
 if (isDebugging()) {
     streams.push({
         stream: process.stdout,
-        level: traceLevel,
-        combined: true
+        level: traceLevel
     })
 }
 
 const logger = pino(baseLogOptions, pino.multistream(streams))
-logger.level = infoLevel
-
-logger.init = (trace) => {
-    logger.setTrace(trace)
-}
-
-logger.setTrace = (trace) => {
-    logger.level = trace ? traceLevel : infoLevel
-    streams.filter(s => s.combined)
-        .forEach(s => {
-            s.level = logger.level
-        })
-    if (trace)
-        logger.trace(`Logger level set to ${logger.level}`)
-    else
-        logger.info(`Logger level set to ${logger.level}`)
-}
 
 const metricsLogStream = rfs.createStream('metrics.log', {...rfsOptions, path: metricsDir})
 const metricsLogger = pino(baseLogOptions, metricsLogStream)

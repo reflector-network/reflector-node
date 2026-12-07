@@ -347,7 +347,6 @@ describe('SettingsManager.statistics reports unusable gateways', () => {
      */
     function statisticsWith(urls) {
         const manager = makeGatewayManager()
-        manager.appConfig.trace = false
         manager.gateways = {urls, configuredUrls: urls || [], challenge: CHALLENGE}
         return manager.statistics
     }
@@ -365,8 +364,11 @@ describe('SettingsManager.statistics reports unusable gateways', () => {
 
     test('a manager that has not applied gateways yet reports nothing about them', () => {
         const manager = makeGatewayManager()
-        manager.appConfig.trace = false
         expect(manager.statistics.connectionIssues).toEqual([])
+    })
+
+    test('the statistics carry no trace flag', () => {
+        expect(Object.keys(makeGatewayManager().statistics)).not.toContain('isTraceEnabled')
     })
 
     //the growth needs the condition that produced it: the data source manager holds a registration issue (its issues
@@ -378,7 +380,6 @@ describe('SettingsManager.statistics reports unusable gateways', () => {
         dataSourcesManager.has.mockImplementation(name => name !== 'missing')
         try {
             const manager = makeGatewayManager()
-            manager.appConfig.trace = false
             manager.config = {
                 isValid: true,
                 network: 'testnet',

@@ -20,7 +20,7 @@ const appConfigPath = `${container.homeDir}/app.config.json`
 const gatewaysPath = `${container.homeDir}/gateways.json`
 const clusterConfigPath = `${container.homeDir}/.config.json`
 const clusterPendingConfigPath = `${container.homeDir}/.pending.config.json`
-//runtime state that is not configuration: the trace toggle. It holds nothing secret
+//where earlier releases stored a trace toggle: no longer read, a leftover file only gets a warning at boot
 const statePath = `${container.homeDir}/.state.json`
 
 /**
@@ -143,7 +143,8 @@ class SettingsManager {
             //shutdown the app if app config is invalid
             throw new Error(`Invalid app config. Issues: ${this.appConfig.issuesString}`)
         }
-        this.__applyStoredTrace()
+        if (fs.existsSync(statePath))
+            logger.warn({msg: '.state.json is no longer read and can be deleted; the node always logs at trace level'})
         await this.setAppConfig(this.appConfig)
 
         //set gateways. Only a missing file means "no gateways configured": a gateways.json that exists belongs to a
@@ -251,33 +252,6 @@ class SettingsManager {
         this.pendingConfig = null
         this.pendingExpirationDate = null
         fs.renameSync(clusterPendingConfigPath, `${clusterPendingConfigPath}.corrupt`)
-    }
-
-    /**
-     * Applies the trace toggle and stores it in the state file. app.config.json holds the node seed and is never
-     * rewritten by the node
-     * @param {boolean} trace - whether trace logging is on
-     */
-    setTrace(trace) {
-        this.appConfig.trace = !!trace
-        logger.setTrace(this.appConfig.trace)
-        writeFileAtomic(statePath, JSON.stringify({trace: this.appConfig.trace}, null, 2))
-    }
-
-    /**
-     * A trace toggle stored by setTrace wins over `trace` in app.config.json. A state file that cannot be read keeps the
-     * value from app.config.json
-     */
-    __applyStoredTrace() {
-        if (!fs.existsSync(statePath))
-            return
-        try {
-            const {trace} = JSON.parse(fs.readFileSync(statePath).toString().trim())
-            if (typeof trace === 'boolean')
-                this.appConfig.trace = trace
-        } catch (err) {
-            logger.warn({msg: 'The stored trace state cannot be read; the trace setting in app.config.json applies', err: err.message})
-        }
     }
 
     /**
@@ -405,7 +379,6 @@ class SettingsManager {
      */
     async setAppConfig(config) {
         this.appConfig = config
-        logger.init(this.appConfig.trace)
         await dataSourceManager.setDataSources([...config.dataSources.values()], container.homeDir)
     }
 
@@ -693,8 +666,7 @@ class SettingsManager {
             currentConfigHash: this.config ? this.config.getHash() : null,
             pendingConfigHash: this.pendingConfig ? this.pendingConfig.config.getHash() : null,
             connectionIssues,
-            version: container.version,
-            isTraceEnabled: this.appConfig.trace
+            version: container.version
         }
     }
 

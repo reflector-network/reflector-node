@@ -36,8 +36,29 @@ describe('AppConfig.clusterConfigHash [NODE-F-01]', () => {
         expect(config.issuesString).toContain('clusterConfigHash')
     })
 
-    test('round-trips through toPlainObject, so setTrace does not drop the anchor', () => {
+    test('round-trips through toPlainObject', () => {
         expect(appConfig({clusterConfigHash: hash}).toPlainObject().clusterConfigHash).toBe(hash)
+    })
+})
+
+describe('AppConfig: trace is no longer a setting', () => {
+    const logger = require('../../src/logger')
+
+    beforeEach(() => logger.warn.mockClear())
+
+    test.each([true, false])('trace: %s is ignored with a warning and the config stays valid', value => {
+        const config = appConfig({trace: value})
+
+        expect(config.isValid).toBe(true)
+        expect(config.trace).toBeUndefined()
+        expect(Object.keys(config.toPlainObject())).not.toContain('trace')
+        expect(logger.warn).toHaveBeenCalledWith({msg: 'trace is no longer read; the node always logs at trace level'})
+    })
+
+    test('a config without it logs no warning', () => {
+        appConfig()
+
+        expect(logger.warn).not.toHaveBeenCalled()
     })
 })
 

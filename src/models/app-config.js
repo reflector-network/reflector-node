@@ -32,7 +32,8 @@ class AppConfig extends IssuesContainer {
         if (config.dbSyncDelay !== undefined)
             logger.warn({msg: 'dbSyncDelay is no longer read; the sync delays are fixed for every node'})
         this.__assignPort(config.port)
-        this.__assignTrace(config.trace)
+        if (config.trace !== undefined)
+            logger.warn({msg: 'trace is no longer read; the node always logs at trace level'})
         this.__assignClusterConfigHash(config.clusterConfigHash)
     }
 
@@ -60,11 +61,6 @@ class AppConfig extends IssuesContainer {
      * @type {number}
      */
     port
-
-    /**
-     * @type {boolean}
-     */
-    trace = false
 
     /**
      * @type {string}
@@ -145,10 +141,6 @@ class AppConfig extends IssuesContainer {
         }
     }
 
-    __assignTrace(trace) {
-        this.trace = !!trace
-    }
-
     __assignClusterConfigHash(clusterConfigHash) {
         try {
             if (!clusterConfigHash)
@@ -168,7 +160,6 @@ class AppConfig extends IssuesContainer {
             secret: this.secret,
             orchestratorUrl: this.orchestratorUrl,
             clusterConfigHash: this.clusterConfigHash,
-            trace: this.trace,
             port: this.port
         }
     }

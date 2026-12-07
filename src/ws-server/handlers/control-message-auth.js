@@ -30,11 +30,10 @@ function parseRouteBinding(binding) {
  * @param {any} message - relayed message; its data carries {data, signature, pubkey}
  * @param {string} nonceType - nonceManager.nonceTypes entry of the message type
  * @param {string} expectedPath - the route the payload must have been signed for
- * @param {{method: string, ownKeyOnly: boolean}} options - method: 'GET' or 'POST', the shape the payload must have;
- * ownKeyOnly: only this node's own key may sign the message
+ * @param {{method: string}} options - method: 'GET' or 'POST', the shape the payload must have
  * @returns {{signer: string, payload: any}}
  */
-function verifyControlMessage(message, nonceType, expectedPath, {method, ownKeyOnly = false}) {
+function verifyControlMessage(message, nonceType, expectedPath, {method}) {
     const relayed = message?.data
     if (!relayed || typeof relayed !== 'object')
         throw new Error('Data is required')
@@ -56,12 +55,9 @@ function verifyControlMessage(message, nonceType, expectedPath, {method, ownKeyO
     if (isPost && payload.nonce !== nonce)
         throw new Error('Signed request carries two different nonces')
     const {publicKey} = container.settingsManager.appConfig
-    if (ownKeyOnly && signer !== publicKey)
-        throw new Error('Only this node key may change its trace setting')
     //the orchestrator authenticates cluster node keys only, so no honest relay carries another signer. This node
     //cannot tell which cluster key is the orchestrator's monitoringKey, so any cluster node key that names this node
-    //with node=<this key> may list and read this node's logs, which are redacted; only SET_TRACE is kept to this
-    //node's own key
+    //with node=<this key> may list and read this node's logs, which are redacted
     if (signer !== publicKey && !container.settingsManager.config?.nodes?.has(signer))
         throw new Error('Signer is not a cluster node')
     if (!verifySignature(signer, signature, getDataHash(payload, signer)))

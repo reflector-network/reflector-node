@@ -39,8 +39,9 @@ Where:
   oracle and subscriptions rounds 20 s after their tick). A node whose config still has it logs a warning at boot.
 - `port` (number) - [optional] TCP port for inbound connections (30347); 1024 or above in the Docker image, see
   [Default ports](#default-ports)
-- `trace` (true|false) - [optional] detailed events tracing (false). A toggle from the admin dashboard is stored in
-  `.state.json` in the home directory and takes precedence
+- `trace` - no longer read: the node always logs everything, debug and trace lines included, and nothing switches that
+  off. A node whose config still has it logs a warning at boot. So does a node whose home directory still holds
+  `.state.json`, where earlier releases kept a trace toggle made from the dashboard; the file can be deleted.
 - `orchestratorUrl` (string) - [optional] orchestrator endpoint, `https://` or `wss://`
   (`https://orchestrator.reflector.network`). `http://` and `ws://` are accepted for a local or staging cluster;
   to any host but this machine they are logged as a warning at boot, because the orchestrator is authenticated by TLS
@@ -195,10 +196,9 @@ Check [admin guide](docs/admin/guide/index.md) for a short 101 course on node ad
 
 ### Who can read a node's logs
 
-The node checks every log and trace request the orchestrator relays: the operator's signature over the exact request,
+The node checks every log request the orchestrator relays: the operator's signature over the exact request,
 the node it names, and a nonce that only moves forward per request type and signer.
 
-- Changing a node's trace setting is accepted only when the node's own key signed the request.
 - Listing or downloading a node's logs is accepted from the node's own key and from **any key of the current cluster
   config** that names the node in the request. The orchestrator lets only its configured `monitoringKey` aim a request at
   another node, but a node cannot tell which cluster key that is.
@@ -207,3 +207,10 @@ the node it names, and a nonce that only moves forward per request type and sign
   addresses), and fields named `secret`, `clusterSecret`, `apiKey` or
   `gatewayValidationKey` are censored, but the logs still describe the node's activity. Treat every cluster operator as
   able to read them.
+
+### What the log files hold
+
+The node keeps the live `combined.log` and 20 rotated files of 2 MB each. A production node writes about 16 MB of log an
+hour, so these files reach back about two and a half hours. A download in Server logs holds only the newest lines of its
+file, up to 768 KiB, so the downloads cover that time with gaps; the complete files are in `logs/` in the node's home
+directory. Older lines exist only where the container's promtail has shipped them.

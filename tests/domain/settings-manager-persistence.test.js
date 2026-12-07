@@ -218,50 +218,26 @@ describe('SettingsManager writes secrets owner-only and whole', () => {
     })
 })
 
-describe('SettingsManager trace state', () => {
-    test('a trace toggle leaves app.config.json byte for byte as it was', async () => {
-        const manager = new SettingsManager()
-        await manager.init()
-        const before = fs.readFileSync(file('app.config.json'), 'utf8')
+describe('a trace toggle left by an earlier release', () => {
+    const leftoverWarning = {msg: '.state.json is no longer read and can be deleted; the node always logs at trace level'}
 
-        manager.setTrace(true)
-
-        expect(fs.readFileSync(file('app.config.json'), 'utf8')).toBe(before)
-        expect(JSON.parse(fs.readFileSync(file('.state.json'), 'utf8'))).toEqual({trace: true})
-        expect(manager.appConfig.trace).toBe(true)
-    })
-
-    test('the stored toggle wins over app.config.json at the next boot', async () => {
-        const first = new SettingsManager()
-        await first.init()
-        first.setTrace(true)
-
-        const second = new SettingsManager()
-        logger.init.mockClear()
-        await second.init()
-
-        expect(second.appConfig.trace).toBe(true)
-        //applied before the logger starts, so the boot itself logs at the stored level
-        expect(logger.init).toHaveBeenCalledWith(true)
-    })
-
-    test('an unreadable state file keeps the setting from app.config.json', async () => {
-        fs.writeFileSync(file('.state.json'), 'not json')
+    test.each([JSON.stringify({trace: false}), 'not json'])('.state.json holding %s is ignored with a warning and left as it is', async content => {
+        fs.writeFileSync(file('.state.json'), content)
         const manager = new SettingsManager()
 
         await manager.init()
 
-        expect(manager.appConfig.trace).toBe(false)
-        expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({msg: expect.stringContaining('trace state')}))
+        expect(logger.warn).toHaveBeenCalledWith(leftoverWarning)
+        expect(fs.readFileSync(file('.state.json'), 'utf8')).toBe(content)
+        expect(manager.setTrace).toBeUndefined()
+        expect(Object.keys(manager.appConfig)).not.toContain('trace')
     })
 
-    test('a stored trace that is not a boolean is ignored', async () => {
-        fs.writeFileSync(file('.state.json'), JSON.stringify({trace: 'yes'}))
-        const manager = new SettingsManager()
+    test('a home without the file gets no such warning, and the node writes none', async () => {
+        await new SettingsManager().init()
 
-        await manager.init()
-
-        expect(manager.appConfig.trace).toBe(false)
+        expect(logger.warn).not.toHaveBeenCalledWith(leftoverWarning)
+        expect(fs.existsSync(file('.state.json'))).toBe(false)
     })
 })
 

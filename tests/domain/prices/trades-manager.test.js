@@ -6,7 +6,6 @@ const AssetMap = require('../../../src/domain/prices/assets-map')
 const {getConcensusData} = require('../../../src/domain/prices/price-manager')
 const TradesManager = require('../../../src/domain/prices/trades-manager')
 const {stopTradesManagersAfterEach} = require('../../helpers/stop-trades-managers')
-const logger = require('../../../src/logger')
 const nodes = [
     {pubkey: 'node1'},
     {pubkey: 'node2'},
@@ -65,7 +64,6 @@ function normalizeTradeData(data, toString) {
 describe('TradesManager', () => {
 
     it.skip('should reach majority', async () => {
-        logger.setTrace(true)
         let reached = 0
         const totalSimsCount = 100
         for (let i = 0; i < totalSimsCount; i++) {

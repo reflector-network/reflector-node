@@ -143,10 +143,6 @@ describe('getConcensusData — consensus', () => {
     const oracleTimestamp = 15 * minute
     const minuteTimestamps = [11, 12, 13, 14, 15].map(t => t * minute)
 
-    beforeAll(() => {
-        logger.setTrace(true)
-    })
-
     test('49 assets, 34 zero, 15 non-zero, one disagreeing node', async () => {
         const allAssets = []
         for (let i = 0; i < 49; i++) {

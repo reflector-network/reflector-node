@@ -14,7 +14,7 @@ const MessageTypes = {
     SYNC: 6,
     PRICE_SYNC: 7,
     STATISTICS_REQUEST: 20,
-    SET_TRACE: 22,
+    //22 was SET_TRACE; the number is not used again
     LOGS_REQUEST: 23,
     LOG_FILE_REQUEST: 24,
     GATEWAYS_GET: 25,
@@ -43,8 +43,6 @@ const MessageTypes = {
                 return 'PRICE_SYNC'
             case MessageTypes.STATISTICS_REQUEST:
                 return 'STATISTICS_REQUEST'
-            case MessageTypes.SET_TRACE:
-                return 'SET_TRACE'
             case MessageTypes.LOGS_REQUEST:
                 return 'LOGS_REQUEST'
             case MessageTypes.LOG_FILE_REQUEST:

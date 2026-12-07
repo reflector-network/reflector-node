@@ -35,7 +35,6 @@ const nonceTypes = {
     //own votes
     CONFIG_FLOOR: 'configFloor',
     //orchestrator control messages, each stored per signer as `${type}:${pubkey}`
-    SET_TRACE: 'setTrace',
     LOGS: 'logs',
     LOG_FILE: 'logFile'
 }

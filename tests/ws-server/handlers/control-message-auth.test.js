@@ -15,7 +15,7 @@ jest.mock('../../../src/ws-server/nonce-manager', () => {
         setNonce: jest.fn((type, nonce) => {
             mockNonces[type] = nonce
         }),
-        nonceTypes: {CONFIG: 'config', PENDING_CONFIG: 'pendingConfig', GATEWAYS: 'gateways', SET_TRACE: 'setTrace', LOGS: 'logs', LOG_FILE: 'logFile'},
+        nonceTypes: {CONFIG: 'config', PENDING_CONFIG: 'pendingConfig', GATEWAYS: 'gateways', LOGS: 'logs', LOG_FILE: 'logFile'},
         mockNonces
     }
 })
@@ -23,7 +23,7 @@ jest.mock('../../../src/ws-server/nonce-manager', () => {
 const logger = require('../../../src/logger')
 const container = require('../../../src/domain/container')
 const nonceManager = require('../../../src/ws-server/nonce-manager')
-const SetTraceHandler = require('../../../src/ws-server/handlers/set-trace-handler')
+const {verifyControlMessage} = require('../../../src/ws-server/handlers/control-message-auth')
 const LogsRequestHandler = require('../../../src/ws-server/handlers/logs-request-handler')
 const LogFileRequestHandler = require('../../../src/ws-server/handlers/log-file-request-handler')
 
@@ -75,19 +75,11 @@ function relayGet(kp, route, query = {}, extra = {}) {
     return JSON.parse(JSON.stringify({data: {...extra, data: payload, signature: signPayload(kp, payload), pubkey: kp.publicKey()}}))
 }
 
-/**
- * A relayed SET_TRACE POST
- * @param {Keypair} kp - signer
- * @param {boolean} isTraceEnabled - signed value
- * @param {object} [query] - query parameters other than the nonce
- * @param {boolean} [unsignedCopy] - the bare value the orchestrator sends beside the payload for older nodes
- * @returns {object} the message
- */
-function relayTrace(kp, isTraceEnabled, query = {}, unsignedCopy = isTraceEnabled) {
+//a relayed POST: the body with the nonce and the route binding, signed as one object
+function relayPost(kp, route, body) {
     const n = nextNonce()
-    const payload = sortObjectKeys({isTraceEnabled, nonce: n, path: binding('logs/trace', query, n)})
-    const message = {data: {isTraceEnabled: unsignedCopy, data: payload, signature: signPayload(kp, payload), pubkey: kp.publicKey()}}
-    return JSON.parse(JSON.stringify(message))
+    const payload = sortObjectKeys({...body, nonce: n, path: binding(route, {}, n)})
+    return JSON.parse(JSON.stringify({data: {data: payload, signature: signPayload(kp, payload), pubkey: kp.publicKey()}}))
 }
 
 let home
@@ -100,9 +92,8 @@ beforeEach(() => {
     fs.writeFileSync(path.join(home, 'logs', 'rotate.txt'), 'rotation')
     container.homeDir = home
     container.settingsManager = {
-        appConfig: {publicKey: own.publicKey(), trace: true},
-        config: {nodes: new Map([[own.publicKey(), {}], [monitor.publicKey(), {}]])},
-        setTrace: jest.fn()
+        appConfig: {publicKey: own.publicKey()},
+        config: {nodes: new Map([[own.publicKey(), {}], [monitor.publicKey(), {}]])}
     }
     for (const key of Object.keys(nonceManager.mockNonces))
         delete nonceManager.mockNonces[key]
@@ -115,7 +106,7 @@ afterEach(() => {
 
 describe('control-message handlers keep their channel policy', () => {
     test('orchestrator channel only, anonymous', () => {
-        for (const Handler of [SetTraceHandler, LogsRequestHandler, LogFileRequestHandler]) {
+        for (const Handler of [LogsRequestHandler, LogFileRequestHandler]) {
             const handler = new Handler()
             expect(handler.allowedChannelTypes).toEqual([ChannelTypes.ORCHESTRATOR])
             expect(handler.allowAnonymous).toBe(true)
@@ -130,7 +121,7 @@ describe('LOGS_REQUEST is verified', () => {
         const result = handler.handle({}, relayGet(own, 'logs'))
         //readdir order is the file system's; the rotation info file is filtered out
         expect(result.logFiles.sort()).toEqual(['combined.log', 'error.log'])
-        expect(result.isTraceEnabled).toBe(true)
+        expect(Object.keys(result)).toEqual(['logFiles'])
         expect(logger.warn).not.toHaveBeenCalled()
     })
 
@@ -268,50 +259,25 @@ describe('LOG_FILE_REQUEST is verified', () => {
     })
 })
 
-describe('SET_TRACE is verified', () => {
-    const handler = new SetTraceHandler()
+//no handler takes a POST any more; the verifier still tells the two shapes apart
+describe('a POST-shaped payload', () => {
+    const verifyPost = message => verifyControlMessage(message, nonceManager.nonceTypes.LOGS, 'logs', {method: 'POST'})
 
-    test('this node own key sets the signed value, not the unsigned copy beside it', () => {
-        handler.handle({}, relayTrace(own, false, {}, true))
-        expect(container.settingsManager.setTrace).toHaveBeenCalledWith(false)
+    test('is refused where a GET is expected, and a GET where a POST is', () => {
+        expect(() => new LogsRequestHandler().handle({}, relayPost(own, 'logs', {}))).toThrow('another method')
+        expect(() => verifyPost(relayGet(own, 'logs'))).toThrow('another method')
     })
 
-    test('the monitoring key may not toggle this node, and burns no nonce trying', () => {
-        expect(() => handler.handle({}, relayTrace(monitor, true, {node: own.publicKey()}))).toThrow('Only this node key may change its trace setting')
-        expect(container.settingsManager.setTrace).not.toHaveBeenCalled()
-        expect(nonceManager.setNonce).not.toHaveBeenCalledWith(`setTrace:${monitor.publicKey()}`, expect.anything())
+    test('is verified as one signed object, which is what comes back', () => {
+        const message = relayPost(own, 'logs', {value: true})
+        expect(verifyPost(message)).toEqual({signer: own.publicKey(), payload: message.data.data})
     })
 
-    test('a signed value flipped after signing is refused', () => {
-        const message = relayTrace(own, false)
-        message.data.data.isTraceEnabled = true
-        expect(() => handler.handle({}, message)).toThrow('Signature is not valid')
-        expect(container.settingsManager.setTrace).not.toHaveBeenCalled()
-    })
-
-    test('a GET-shaped signature cannot toggle tracing', () => {
-        expect(() => handler.handle({}, relayGet(own, 'logs/trace'))).toThrow('another method')
-    })
-
-    test('an unsigned toggle is refused', () => {
-        expect(() => handler.handle({}, {data: {isTraceEnabled: true}})).toThrow('Signer public key is required')
-        expect(container.settingsManager.setTrace).not.toHaveBeenCalled()
-    })
-
-    test('a body nonce that differs from the nonce in its route is refused, although signed', () => {
+    test('is refused when its body nonce differs from the nonce in its route, although signed', () => {
         const n = nextNonce()
-        const payload = sortObjectKeys({isTraceEnabled: true, nonce: n + 1, path: binding('logs/trace', {}, n)})
-        const message = {data: {isTraceEnabled: true, data: payload, signature: signPayload(own, payload), pubkey: own.publicKey()}}
-        expect(() => handler.handle({}, message)).toThrow('two different nonces')
-        expect(container.settingsManager.setTrace).not.toHaveBeenCalled()
-    })
-
-    test('a signed value that is not a boolean is refused', () => {
-        const n = nextNonce()
-        const payload = sortObjectKeys({isTraceEnabled: 'true', nonce: n, path: binding('logs/trace', {}, n)})
-        const message = {data: {isTraceEnabled: true, data: payload, signature: signPayload(own, payload), pubkey: own.publicKey()}}
-        expect(() => handler.handle({}, message)).toThrow('isTraceEnabled must be a boolean')
-        expect(container.settingsManager.setTrace).not.toHaveBeenCalled()
+        const payload = sortObjectKeys({value: true, nonce: n + 1, path: binding('logs', {}, n)})
+        const message = {data: {data: payload, signature: signPayload(own, payload), pubkey: own.publicKey()}}
+        expect(() => verifyPost(message)).toThrow('two different nonces')
     })
 })
 

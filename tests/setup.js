@@ -5,8 +5,6 @@ jest.mock('../src/logger', () => ({
     warn: jest.fn(),
     error: jest.fn(),
     trace: jest.fn(),
-    init: jest.fn(),
-    setTrace: jest.fn(),
     addMetrics: jest.fn(),
-    level: 'info'
+    level: 'trace'
 }))

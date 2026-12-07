@@ -66,3 +66,12 @@ describe('HandlersManager', () => {
         expect(handler.handle).toHaveBeenCalledWith(channel, message)
     })
 })
+
+test('message type 22, which was SET_TRACE, has no handler and no name', async () => {
+    const manager = new HandlersManager()
+    const channel = {isValidated: false, type: ChannelTypes.ORCHESTRATOR}
+
+    await expect(manager.handle(channel, {type: 22})).rejects.toThrow('Message type 22 is not supported')
+    expect(Object.values(MessageTypes)).not.toContain(22)
+    expect(MessageTypes.getName(22)).toBe('UNKNOWN')
+})

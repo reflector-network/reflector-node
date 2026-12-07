@@ -15,7 +15,7 @@ class LogsRequestHandler extends BaseHandler {
         verifyControlMessage(message, nonceManager.nonceTypes.LOGS, 'logs', {method: 'GET'})
         const logFiles = fs.readdirSync(`${container.homeDir}/logs`)
             .filter(f => !f.endsWith('.txt'))//rotation info files
-        return {logFiles, isTraceEnabled: container.settingsManager.appConfig.trace}
+        return {logFiles}
     }
 }
 
