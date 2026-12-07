@@ -13,6 +13,7 @@ const {priceSyncDelay} = require('../sync-delays')
 const TradesCache = require('./trades-cache')
 const {getRetentionHeartbeat} = require('./trades-cache')
 const AssetsMap = require('./assets-map')
+const fetchRecords = require('./fetch-records')
 const {validatePriceSyncItem, getSyncWindow, getMaxSyncTimestamps, maxSyncKeys} = require('./price-sync-validator')
 
 //TODO: implement timestamp manager, to avoid confusion with the timestamps
@@ -293,6 +294,19 @@ function addAssetToMap(assetsMap, source, baseAsset, assets) {
 
 function formatSourceAssetKey(source, baseAsset) {
     return `${source}_${baseAsset.code}`
+}
+
+/**
+ * Writes the fetch record of a price runner tick for the key of an assets map. A load without a tick writes none. Never
+ * throws: the store catches its own failures, and this runs on the fetch path
+ * @param {AssetsMap} assetsMap - the assets map of the load
+ * @param {number} [tick] - the price runner's tick, in milliseconds
+ * @param {'ok'|'failed'|'skipped'} outcome - how the load of the tick went
+ * @param {number} [duration] - milliseconds from the start of the load, or of the tick's wait before it, until it settled
+ */
+function recordFetch(assetsMap, tick, outcome, duration) {
+    if (tick !== undefined)
+        fetchRecords.add(assetsMap, tick, outcome, duration)
 }
 
 /**
@@ -640,6 +654,7 @@ class TradesManager {
 
     /**
      * @param {AssetsMap} assetsMap - asset map
+     * @returns {Promise<'no-route'|undefined>} 'no-route' when nothing was fetched for lack of a gateway route
      */
     async loadTradesDataForSource(assetsMap) {
         const {currentTimestamp, tradesTimestamp} = getCurrentTimestampInfo()
@@ -655,7 +670,7 @@ class TradesManager {
                 this.__noGatewayRouteWarnedAt = currentTimestamp
                 logger.warn({msg: 'Gateways are configured but none is usable; exchanges prices are not fetched rather than fetched directly', source, timestamp: currentTimestamp})
             }
-            return
+            return 'no-route' //recorded as a failed fetch of the tick
         }
 
         const key = formatSourceAssetKey(source, baseAsset)
@@ -720,42 +735,68 @@ class TradesManager {
      * @returns {void}
      */
     loadTradesData(timestamp) {
-        const assetsMaps = getAssetsMap(timestamp)
-        for (const assetsMap of assetsMaps.filter(a => a.assets.length > 0))
-            this.__loadDataForAssetMap(assetsMap)
+        const assetsMaps = getAssetsMap(timestamp).filter(a => a.assets.length > 0)
+        fetchRecords.retain(assetsMaps) //a key that is no longer fetched loses its records
+        for (const assetsMap of assetsMaps)
+            this.__loadDataForAssetMap(assetsMap, timestamp)
     }
 
-    __loadDataForAssetMap(assetsMap) {
+    /**
+     * Loads the trades data of an assets map, one load per key at a time: a map that comes while its key loads waits
+     * behind that load, and a newer map takes the place of one already waiting. Every tick gets one fetch record: ok or
+     * failed with the milliseconds counted from its load's start, or from the start of its wait when it waited, or
+     * skipped when it never got a load of its own
+     * @param {AssetsMap} assetsMap - assets map to load
+     * @param {number} [tick] - the price runner's tick, in milliseconds; a call without it writes no record
+     * @param {number} [queuedAt] - when the tick began to wait, in milliseconds; passed only by the load of a waiting tick
+     */
+    __loadDataForAssetMap(assetsMap, tick, queuedAt) {
         const {source, baseAsset} = assetsMap
         const key = formatSourceAssetKey(source, baseAsset)
         try {
             let pendingRequest = this.__pendingTradesRequest.get(key)
             //set new version of asset map
             if (pendingRequest) {
+                //the tick already waiting never gets a load of its own. It is recorded before the newer tick takes its
+                //place, so the catch below can never add a second record for a tick that is queued
+                if (pendingRequest.nextMap)
+                    recordFetch(pendingRequest.nextMap, pendingRequest.nextTick, 'skipped')
                 pendingRequest.nextMap = assetsMap
+                pendingRequest.nextTick = tick
+                pendingRequest.nextQueuedAt = Date.now()
                 return
             }
+            //the load of a waiting tick counts the wait too
+            const startedAt = queuedAt ?? Date.now()
             //register new request
             pendingRequest = {promise: runWithContext(async () => await this.loadTradesDataForSource(assetsMap))}
-            //register catch and finally
+            //register the record, catch and finally
             pendingRequest
                 .promise
-                .catch(err => {
-                    if (err?.skipped) //a key held by an unsettled call: loadPriceData has logged it
-                        return
-                    logger.error({err, msg: 'Error loading prices for source', source: assetsMap.source, baseAsset: assetsMap.baseAsset.toString()})
-                })
+                .then(
+                    result => recordFetch(assetsMap, tick, result === 'no-route' ? 'failed' : 'ok', Date.now() - startedAt),
+                    err => {
+                        if (err?.skipped) { //a key held by an unsettled call: loadPriceData has logged it
+                            recordFetch(assetsMap, tick, 'skipped')
+                            return
+                        }
+                        recordFetch(assetsMap, tick, 'failed', Date.now() - startedAt)
+                        logger.error({err, msg: 'Error loading prices for source', source: assetsMap.source, baseAsset: assetsMap.baseAsset.toString()})
+                    }
+                )
                 .finally(() => {
-                    const {nextMap} = this.__pendingTradesRequest.get(key)
+                    const {nextMap, nextTick, nextQueuedAt} = this.__pendingTradesRequest.get(key)
                     this.__pendingTradesRequest.delete(key)
                     if (nextMap) {
-                        this.__loadDataForAssetMap(nextMap)
+                        //the load belongs to the waiting tick: it records that tick, its wait included
+                        this.__loadDataForAssetMap(nextMap, nextTick, nextQueuedAt)
                     }
                 })
             //set pending request
             this.__pendingTradesRequest.set(key, pendingRequest)
         } catch (err) {
             logger.error({err, msg: 'Error loading trades data for source', source, baseAsset})
+            recordFetch(assetsMap, tick, 'failed', 0)
         }
     }
 

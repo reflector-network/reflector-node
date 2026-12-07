@@ -5,9 +5,12 @@ jest.mock('../../src/utils/requests-helper', () => ({
     makeRequest: jest.fn()
 }))
 
+const fs = require('fs')
+const path = require('path')
 const logger = require('../../src/logger')
 const container = require('../../src/domain/container')
 const {makeRequest} = require('../../src/utils/requests-helper')
+const fetchRecords = require('../../src/domain/prices/fetch-records')
 const statisticsManager = require('../../src/domain/statistics-manager')
 
 describe('StatisticsManager metrics worker', () => {
@@ -60,5 +63,90 @@ describe('StatisticsManager gateway metrics', () => {
         expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('t0ken-path')
         expect(logger.addMetrics.mock.calls[0][0].gatewaysCount).toBe(1)
         expect(logger.addMetrics.mock.calls[0][0].metrics).toEqual(['n/a'])
+    })
+})
+
+describe('StatisticsManager reports data fetches and gateway numbers', () => {
+    const settings = gateways => ({statistics: {connectionIssues: []}, gateways})
+
+    beforeEach(() => {
+        makeRequest.mockReset()
+        fetchRecords.clear()
+        statisticsManager.__gateways = null
+    })
+
+    afterEach(() => {
+        clearTimeout(statisticsManager.__metricsTimeout)
+        container.settingsManager = null
+    })
+
+    test('how many gateways are configured and how many answered the last metrics request', async () => {
+        makeRequest.mockImplementation(url => (url.startsWith('https://gw1.') ? Promise.resolve({data: {}}) : Promise.reject(new Error('down'))))
+        container.settingsManager = settings({
+            urls: ['https://gw1.example.com', 'https://gw2.example.com'],
+            configuredUrls: ['https://gw1.example.com', 'https://gw2.example.com', 'ftp://gw3.example.com'],
+            gatewayValidationKey: 'k'
+        })
+        await statisticsManager.__metricsWorker()
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 1})
+    })
+
+    test('a round in which every gateway request fails reports answering 0', async () => {
+        makeRequest.mockRejectedValue(new Error('down'))
+        container.settingsManager = settings({
+            urls: ['https://gw1.example.com', 'https://gw2.example.com'],
+            configuredUrls: ['https://gw1.example.com', 'https://gw2.example.com'],
+            gatewayValidationKey: 'k'
+        })
+        await statisticsManager.__metricsWorker()
+        expect(makeRequest).toHaveBeenCalledTimes(2)
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 2, answering: 0})
+    })
+
+    test('a round without settings leaves the earlier gateway numbers as they are', async () => {
+        makeRequest.mockResolvedValue({data: {}})
+        const earlier = settings({urls: ['https://gw1.example.com'], configuredUrls: ['https://gw1.example.com'], gatewayValidationKey: 'k'})
+        container.settingsManager = earlier
+        await statisticsManager.__metricsWorker()
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 1, answering: 1})
+        container.settingsManager = null
+        await statisticsManager.__metricsWorker()
+        container.settingsManager = earlier
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 1, answering: 1})
+        expect(makeRequest).toHaveBeenCalledTimes(1) //the round without settings requested nothing
+    })
+
+    test('no gateways configured is zero of zero, and the numbers are null until a round has seen the settings', async () => {
+        await statisticsManager.__metricsWorker()
+        container.settingsManager = settings({urls: null, configuredUrls: []})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toBeNull()
+        await statisticsManager.__metricsWorker()
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 0, answering: 0})
+    })
+
+    test('the fetch records go out with every answer', () => {
+        container.settingsManager = settings({urls: null, configuredUrls: []})
+        fetchRecords.add({source: 'exchanges', baseAsset: {code: 'USD'}}, 60_000, 'ok', 6000)
+        fetchRecords.add({source: 'exchanges', baseAsset: {code: 'USD'}}, 120_000, 'skipped')
+        const expected = [{
+            source: 'exchanges',
+            baseAsset: 'USD',
+            records: [{timestamp: 60_000, outcome: 'ok', duration: 6000}, {timestamp: 120_000, outcome: 'skipped'}]
+        }]
+        expect(statisticsManager.getStatistics().dataFetch.fetches).toEqual(expected)
+        expect(JSON.parse(JSON.stringify(statisticsManager.getStatistics())).dataFetch).toEqual({fetches: expected, gateways: null})
+    })
+
+    test('the fetch records are written by the trades manager and read by the statistics, and by nothing else', () => {
+        const src = path.resolve(__dirname, '../../src')
+        //a path to the store in any quotes, with or without the .js suffix
+        const namesStore = /fetch-records(?:\.js)?['"`]/
+        for (const form of ['require(\'./fetch-records\')', 'require("./fetch-records")', 'require(\'./prices/fetch-records.js\')', 'require(`${dir}/fetch-records`)'])
+            expect(namesStore.test(form)).toBe(true)
+        const users = fs.readdirSync(src, {recursive: true})
+            .map(file => file.split(path.sep).join('/'))
+            .filter(file => file.endsWith('.js') && namesStore.test(fs.readFileSync(path.join(src, file), 'utf8')))
+            .sort()
+        expect(users).toEqual(['domain/prices/trades-manager.js', 'domain/statistics-manager.js'])
     })
 })

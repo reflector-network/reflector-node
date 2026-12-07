@@ -228,3 +228,20 @@ The node keeps the live `combined.log` and 20 rotated files of 2 MB each. A prod
 hour, so these files reach back about two and a half hours. A download in Server logs holds only the newest lines of its
 file, up to 768 KiB, so the downloads cover that time with gaps; the complete files are in `logs/` in the node's home
 directory. Older lines exist only where the container's promtail has shipped them.
+
+### Data fetch times
+
+With every statistics answer the node tells the orchestrator how its last five price fetches per source and base asset
+went (ok, failed or skipped, and how long each took), how many gateways it has configured and how many answered its
+last metrics request. No URL and no price is part of it, and none of it reaches a transaction.
+
+The time of a fetch counts from when the node starts the fetch, 15 s after the minute, or from when a minute began to
+wait for an earlier fetch. A fetch that takes more than 25 s delivers after the other nodes have stopped waiting, 40 s
+after the minute, and counts as late. A fetch is skipped when the node never started it: a newer minute took its place
+while it waited, or an earlier connector call had still not settled.
+
+The orchestrator keeps one hour in memory and raises an issue for a node that is much slower than the others, for
+failed, skipped or late fetches, and for a source that is slow or failing on most nodes.
+
+The issue lines are as public as a node's connection issues. The hour table and the gateway numbers go only to a signed
+request from a cluster operator.

@@ -3,6 +3,7 @@ const nodesManager = require('../domain/nodes/nodes-manager')
 const logger = require('../logger')
 const {makeRequest, loggableHost} = require('../utils/requests-helper')
 const container = require('./container')
+const fetchRecords = require('./prices/fetch-records')
 
 class ContractStatistics {
     constructor(contractId, type) {
@@ -118,13 +119,23 @@ class StatisticsManager {
         this.__metricsWorker()
     }
 
+    /**
+     * How many gateways the node has configured and how many answered the last metrics request; null until a metrics
+     * round has found the settings
+     * @type {{configured: number, answering: number}|null}
+     * @private
+     */
+    __gateways = null
+
     async __metricsWorker() {
         try {
-            const {urls, gatewayValidationKey} = container?.settingsManager?.gateways || {}
+            const gateways = container?.settingsManager?.gateways
+            const {urls, gatewayValidationKey} = gateways || {}
             const gatewayUrls = urls || [] //urls is null when no gateways are configured; this path never goes direct
 
             const metrics = []
             const requests = []
+            let answering = 0
             for (let i = 0; i < gatewayUrls.length; i++) {
                 const currentGateway = gatewayUrls[i]
                 requests[i] =
@@ -136,6 +147,7 @@ class StatisticsManager {
                             })
                             .then(response => {
                                 metrics[i] = response.data
+                                answering++
                             })
                             .catch(e => {
                                 metrics[i] = 'n/a'
@@ -144,6 +156,8 @@ class StatisticsManager {
                             })
             }
             await Promise.all(requests)
+            if (gateways)
+                this.__gateways = {configured: (gateways.configuredUrls || gatewayUrls).length, answering}
             const gatewaysMetrics = {
                 gatewaysCount: gatewayUrls.length,
                 from: this.__lastGatewayMetricsDate,
@@ -253,6 +267,7 @@ class StatisticsManager {
             oracleStatistics: contractStatistics, //legacy
             contractStatistics,
             processedHashes,
+            dataFetch: {fetches: fetchRecords.getAll(), gateways: this.__gateways},
             ...settingsStatistics
         }
     }

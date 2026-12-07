@@ -156,3 +156,17 @@ them. See [Which subscriptions are served](../../how-it-works.md#which-subscript
 The value will be automatically normalized to avoid concurrency conflicts with price updates.
 If you want to add a new node as soon as possible, you can set the timestamp to 0. 
 After the majority of nodes confirm the update, the timestamp will be set to the current time + 10 minutes.
+
+## Data fetch times
+
+The "Data fetch" entry of the left menu shows the last hour of price fetches per source and base asset, and per node.
+
+- "Late" means the fetch succeeded but took more than 25 s, counted from when the node starts the fetch, 15 s after the
+  minute, or from when a minute began to wait for an earlier fetch. Such a fetch delivers after the other nodes have
+  stopped waiting, 40 s after the minute, so the round was priced without this node's newest minute.
+- "Skipped" fetches count as failed. The node never started them: a newer minute took their place while an earlier fetch
+  was still running, or an earlier connector call had still not settled.
+- For `exchanges`, look at the gateway column first.
+- An issue that stands for an hour is mailed, at most once a day.
+
+These limits are set in the orchestrator; its README has the current values.
