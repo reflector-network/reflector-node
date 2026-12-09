@@ -225,9 +225,10 @@ the node it names, and a nonce that only moves forward per request type and sign
 ### What the log files hold
 
 The node keeps the live `combined.log` and 20 rotated files of 2 MB each. A production node writes about 16 MB of log an
-hour, so these files reach back about two and a half hours. A download in Server logs holds only the newest lines of its
-file, up to 768 KiB, so the downloads cover that time with gaps; the complete files are in `logs/` in the node's home
-directory. Older lines exist only where the container's promtail has shipped them.
+hour, so these files reach back about two and a half hours. A download in Server logs holds its file whole: the node
+sends up to 3 MiB, which a rotated file stays under. Of a larger file it sends only the newest lines, and the dashboard
+says so; the complete files are in `logs/` in the node's home directory. Older lines exist only where the container's
+promtail has shipped them.
 
 ### Data fetch times
 

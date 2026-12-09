@@ -283,26 +283,42 @@ describe('a POST-shaped payload', () => {
 
 describe('LOG_FILE_REQUEST answer size', () => {
     const handler = new LogFileRequestHandler()
-    const budget = 768 * 1024
+    const budget = 3 * 1024 * 1024
+    const logLine = JSON.stringify({level: 'info', time: '2026-09-24T00:00:00.000Z', msg: 'Loaded trade data "quoted"', source: 'exchanges'})
+    const logLines = count => Array.from({length: count}, (_, i) => `${logLine.slice(0, -1)},"n":${i}}`)
 
-    test('a large log answers with its newest whole lines within 768 KiB of escaped text', () => {
-        const line = JSON.stringify({level: 'info', time: '2026-09-24T00:00:00.000Z', msg: 'Loaded trade data "quoted"', source: 'exchanges'})
-        const lines = Array.from({length: 20_000}, (_, i) => `${line.slice(0, -1)},"n":${i}}`)
+    test('a rotated log, a little past 2 MiB on disk, is answered whole', () => {
+        const lines = logLines(19_000)
+        const content = lines.join('\n')
+        expect(Buffer.byteLength(content)).toBeGreaterThan(2 * 1024 * 1024)
+        expect(Buffer.byteLength(content)).toBeLessThan(2.2 * 1024 * 1024)
+        fs.writeFileSync(path.join(home, 'logs', 'combined.log'), content + '\n')
+
+        const {logFile, truncated} = handler.handle({}, relayGet(own, 'logs/combined.log', {}, {logFileName: 'combined.log'}))
+
+        expect(truncated).toBe(false)
+        expect(logFile === content).toBe(true) //toBe would print both 2 MiB strings on a failure
+    })
+
+    test('a larger log answers with its newest whole lines within 3 MiB of escaped text', () => {
+        const lines = logLines(40_000)
         fs.writeFileSync(path.join(home, 'logs', 'combined.log'), lines.join('\n') + '\n')
 
         const {logFile, truncated} = handler.handle({}, relayGet(own, 'logs/combined.log', {}, {logFileName: 'combined.log'}))
 
         expect(truncated).toBe(true)
-        expect(Buffer.byteLength(JSON.stringify(logFile))).toBeLessThanOrEqual(budget)
+        const size = Buffer.byteLength(JSON.stringify(logFile))
+        expect(size).toBeLessThanOrEqual(budget)
+        expect(size).toBeGreaterThan(budget - 256 * 1024) //the budget is used, not a fraction of it
         expect(logFile.endsWith(lines[lines.length - 1])).toBe(true)
         expect(lines).toContain(logFile.split('\n')[0]) //it starts at a whole line
     })
 
     test('a log under the budget in bytes whose newest lines escape to twice their size is cut to the budget too', () => {
-        //700 000 bytes on disk, about 1 200 000 escaped, and the escaping is all at the new end, so one proportional cut
-        //is not enough
-        const plain = Array.from({length: 2_000}, (_, i) => `${i}`.padEnd(99, 'p'))
-        const quoted = Array.from({length: 5_000}, (_, i) => `${i}`.padEnd(99, '"'))
+        //2 800 000 bytes on disk, about 4 800 000 escaped, and the escaping is all at the new end, so one proportional
+        //cut is not enough
+        const plain = Array.from({length: 8_000}, (_, i) => `${i}`.padEnd(99, 'p'))
+        const quoted = Array.from({length: 20_000}, (_, i) => `${i}`.padEnd(99, '"'))
         const lines = [...plain, ...quoted]
         fs.writeFileSync(path.join(home, 'logs', 'combined.log'), lines.join('\n'))
 

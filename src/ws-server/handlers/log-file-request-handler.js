@@ -6,10 +6,11 @@ const nonceManager = require('../nonce-manager')
 const BaseHandler = require('./base-handler')
 const {verifyControlMessage} = require('./control-message-auth')
 
-//node-orchestrator relays the answer as one frame and caps node frames at 4 MiB. A log rotates at 2 MB, but a
-//log of JSON lines about doubles when escaped for the wire, so the answer keeps the newest lines within this budget of
-//escaped text
-const maxAnswerBytes = 768 * 1024
+//node-orchestrator relays the answer as one frame. It accepts 4 MiB from a node and closes the connection on a larger
+//frame (before 0.13.0 it set no cap of its own). A log rotates a little past 2 MiB and grows when its JSON lines are
+//escaped for the wire: by up to 18% on the logs node-orchestrator measured, 2.46 MiB at most. This budget of escaped
+//text carries such a file whole and leaves the frame 1 MiB of room; a larger file keeps its newest lines within it
+const maxAnswerBytes = 3 * 1024 * 1024
 
 //a log file name as the logger and its rotation write them (combined.log, 20260924-0000-01-combined.log): no separator,
 //and no leading dot, so '.', '..' and hidden files are refused before any file system call
