@@ -78,6 +78,8 @@ class OracleRunner extends RunnerBase {
         const activeAssets = assets.filter(a => !!a).length
 
         let updateTxBuilder = null
+        //set with the price update only: a rejected init transaction stays final
+        let canBuildAgain = null
         if (!contractState.isInitialized) {
             updateTxBuilder = async (account, fee, maxTime) => await buildOracleInitTransaction({
                 account,
@@ -122,6 +124,8 @@ class OracleRunner extends RunnerBase {
                 maxTime,
                 protocol
             })
+            //the words go into the warning of the build that is built again
+            canBuildAgain = async () => await this.__isRoundNotOnChain(timestamp, sorobanRpc) && 'the round is not on chain yet'
         } else {
             //name the guard that stopped the update; a silent skip here would be indistinguishable from a healthy idle tick
             logger.debug({
@@ -141,10 +145,32 @@ class OracleRunner extends RunnerBase {
             sourceAccount,
             baseFee,
             timestamp,
-            this.__delay
+            this.__delay,
+            canBuildAgain
         )
 
         return true
+    }
+
+    /**
+     * Asked after the simulation rejected a price update. The contract refuses a timestamp it already holds, and also
+     * one later than the ledger time, which the rpc takes from its newest ledger: while that ledger is from before the
+     * round's timestamp the refusal clears by itself, and once the other nodes have landed the round it never does. The
+     * contract's last timestamp tells the two apart. Only the contract instance is read, without the version simulation
+     * @param {number} timestamp - the round's timestamp
+     * @param {string[]} sorobanRpc - soroban rpc urls
+     * @returns {Promise<boolean>} true while the contract holds no price for the round; rejects when the read fails
+     */
+    async __isRoundNotOnChain(timestamp, sorobanRpc) {
+        const {lastTimestamp} = await getOracleContractState(this.contractId, sorobanRpc)
+        const notOnChain = lastTimestamp < timestamp
+        logger.debug({
+            msg: notOnChain ? 'Price update rejected: the round is not on chain yet' : 'Price update rejected: the round is already on chain',
+            ...this.__contractInfo,
+            timestamp,
+            lastTimestamp: Number(lastTimestamp)
+        })
+        return notOnChain
     }
 
     /**

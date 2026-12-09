@@ -126,6 +126,7 @@ const buildTimeoutMessage = 'Transaction build timed out.'
 //a failed build is built again after this pause, about one ledger, for as long as its attempt lasts: attempt 2 is the
 //last one, and a dropped connection or a briefly unavailable rpc would otherwise end the round
 const buildRetryPause = 5_000
+const rejectedBuildCheckTimeoutMessage = 'Rejected build check timed out.'
 //one budget for the reads a worker makes before it builds. They sit outside the build deadline, and makeServerRequest
 //retries 3 x N urls with a 300 ms sleep between rounds, so the 15 s per-request deadline still allows ~135 s per call
 //on three dead urls - longer than the shortest transaction envelope (60 s from syncTimestamp). Ruling 6
@@ -171,12 +172,22 @@ function isExpectedTimeout(e) {
 
 /**
  * @param {Error} e - error raised by a build
- * @returns {boolean} true when the simulation refused the transaction - InvalidTimestamp when the other nodes already
- * landed the round - so building it again cannot help. reflector-shared marks a refusal with simulationRejectedCode; an
- * error without a code is never one, even where the constant is missing
+ * @returns {boolean} true when the simulation refused the transaction. The same build is refused again for as long as
+ * the reason holds: the oracle's InvalidTimestamp never clears once the other nodes have landed the round, and clears
+ * within seconds when the rpc's newest ledger was still from before the round's timestamp. So a rejection is final
+ * unless the caller's check says that building again can help (__buildTransaction). reflector-shared marks a refusal
+ * with simulationRejectedCode; an error without a code is never one, even where the constant is missing
  */
 function isSimulationRejection(e) {
     return !!e?.code && e.code === simulationRejectedCode
+}
+
+/**
+ * @param {any} message - an error message
+ * @returns {any} its first line: a rejected simulation carries the contract's whole event log after it
+ */
+function firstLine(message) {
+    return typeof message === 'string' ? message.split('\n', 1)[0] : message
 }
 
 /**
@@ -512,11 +523,14 @@ class RunnerBase {
      * @param {number} baseFee - base fee
      * @param {number} timestamp - sync timestamp
      * @param {number} [syncDelay] - sync delay
+     * @param {(function(): Promise<boolean|string>)|null} [canBuildAgain] - asked after a build the simulation rejected.
+     * It resolves false when building again cannot help; otherwise true, or a few words saying why, which the warning
+     * of that build carries. Without it a rejection is final
      * @returns {Promise<LandedTransaction>} the submission result and the built transaction that landed. A caller that
      * needs anything from the build reads it from this tx: a build abandoned by its deadline keeps running and must not
      * be able to decide anything
      */
-    async __buildAndSubmitTransaction(buildTxFn, account, baseFee, timestamp, syncDelay = 0) {
+    async __buildAndSubmitTransaction(buildTxFn, account, baseFee, timestamp, syncDelay = 0, canBuildAgain = null) {
         const errors = []
 
         const {settingsManager} = container
@@ -543,7 +557,7 @@ class RunnerBase {
                 if (maxTime * 1000 < Date.now()) //if the max time is already passed
                     throw new Error(txTimeoutMessage)
 
-                const tx = await this.__buildTransaction(buildTxFn, account, fee, maxTime, {syncTimestamp, submitAttempt})
+                const tx = await this.__buildTransaction(buildTxFn, account, fee, maxTime, {syncTimestamp, submitAttempt}, canBuildAgain)
                 //reflector-shared substitutes a footprint-restore transaction when the simulation demands one. The flag is
                 //non-enumerable and does not survive an xdr rebuild, so it is read here, before anything re-parses the tx.
                 const isRestore = !!tx?.transaction?.isRestore
@@ -586,16 +600,18 @@ class RunnerBase {
     /**
      * Builds one attempt's transaction, each build under its own deadline, never longer than what is left of the
      * attempt's envelope. A failed build is built again after buildRetryPause while the attempt lasts, from the same
-     * account, fee and maxTime, so it carries the hash the other nodes signed; a simulation rejection is final
+     * account, fee and maxTime, so it carries the hash the other nodes signed. A simulation rejection is final unless
+     * canBuildAgain, asked after each one, says that building again can help
      * @param {function} buildTxFn - build function
      * @param {Account} account - account object
      * @param {number} fee - this attempt's fee
      * @param {number} maxTime - this attempt's max time, in seconds
      * @param {{syncTimestamp: number, submitAttempt: number}} round - the round and attempt, for the log
+     * @param {(function(): Promise<boolean|string>)|null} [canBuildAgain] - the caller's check for a rejected build
      * @returns {Promise<PendingTransactionBase|null>} the built transaction; rejects with the last build's error once
      * the attempt has no time left for another
      */
-    async __buildTransaction(buildTxFn, account, fee, maxTime, round) {
+    async __buildTransaction(buildTxFn, account, fee, maxTime, round, canBuildAgain = null) {
         for (let build = 1; ; build++) {
             try {
                 return await withDeadline(
@@ -608,14 +624,60 @@ class RunnerBase {
                     buildTimeoutMessage
                 )
             } catch (e) {
-                const timeLeft = maxTime * 1000 - Date.now()
-                if (isSimulationRejection(e) || timeLeft <= buildRetryPause)
+                let timeLeft = maxTime * 1000 - Date.now()
+                if (timeLeft <= buildRetryPause)
                     throw e
-                logger.warn({msg: 'Transaction build failed; building it again', ...this.__contractInfo, ...round, build, reason: e?.message, retryIn: buildRetryPause, timeLeft})
+                //set for a rejected build only: what its check answered
+                let rejectionCheck = null
+                if (isSimulationRejection(e)) {
+                    rejectionCheck = await this.__canBuildRejectedAgain(canBuildAgain, timeLeft, round)
+                    if (!rejectionCheck)
+                        throw e
+                    if (!this.isRunning) //stopped while the check ran
+                        throw new Error(runnerStoppedMessage)
+                    //the check took time of its own
+                    timeLeft = maxTime * 1000 - Date.now()
+                    if (timeLeft <= buildRetryPause)
+                        throw e
+                }
+                logger.warn({
+                    msg: 'Transaction build failed; building it again',
+                    ...this.__contractInfo,
+                    ...round,
+                    build,
+                    reason: firstLine(e?.message),
+                    ...rejectionCheck && {rejectionCheck},
+                    retryIn: buildRetryPause,
+                    timeLeft
+                })
             }
             await new Promise(resolve => setTimeout(resolve, buildRetryPause))
             if (!this.isRunning)
                 throw new Error(runnerStoppedMessage)
+        }
+    }
+
+    /**
+     * Asks the caller's check about a build the simulation rejected, under a deadline that never outlasts the attempt.
+     * A check that fails or hangs gives no answer, and the next simulation is the one that can: build again
+     * @param {(function(): Promise<boolean|string>)|null} canBuildAgain - the caller's check, if it has one
+     * @param {number} timeLeft - what is left of the attempt, in milliseconds
+     * @param {{syncTimestamp: number, submitAttempt: number}} round - the round and attempt, for the log
+     * @returns {Promise<string|false>} false when there is no check or it said no. Otherwise what the warning of the
+     * build that is built again says about it: the check's own words when it answered with a text, 'allowed' for
+     * any other yes, 'no answer' when it failed or passed its deadline
+     */
+    async __canBuildRejectedAgain(canBuildAgain, timeLeft, round) {
+        if (!canBuildAgain)
+            return false
+        try {
+            const answer = await withDeadline(canBuildAgain(), Math.min(buildTimeout, timeLeft), rejectedBuildCheckTimeoutMessage)
+            if (!answer)
+                return false
+            return typeof answer === 'string' ? answer : 'allowed'
+        } catch (err) {
+            logger.debug({msg: 'Could not check whether the rejected build can be built again; building it again', ...this.__contractInfo, ...round, reason: firstLine(err?.message)})
+            return 'no answer'
         }
     }
 

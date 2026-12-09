@@ -87,10 +87,11 @@ const built = () => 'built'
  * @param {Array<Function>} behaviours - what each build does in turn: networkFailure, rejection, hang or built
  * @param {number} sync - the round's sync timestamp
  * @param {number} [roundLength] - round length override
+ * @param {Function} [canBuildAgain] - the check asked after a rejected build
  * @returns {{runner: TestRunner, builds: Array<{at: number, fee: number, maxTime: number}>, outcome: Promise<Object>}} the
  * outcome settles to {value} when the round lands and {error} when it fails
  */
-function startRound(behaviours, sync, roundLength) {
+function startRound(behaviours, sync, roundLength, canBuildAgain) {
     container.settingsManager = {
         appConfig: {keypair: ownKp, publicKey: ownKp.publicKey()},
         nodes: new Map([[ownKp.publicKey(), {pubkey: ownKp.publicKey()}]]),
@@ -111,7 +112,7 @@ function startRound(behaviours, sync, roundLength) {
             ? new TestTransaction({hash: () => hash, fee, toXdr: () => 'xdr'}, sync, PendingTransactionType.ORACLE_PRICE_UPDATE)
             : result
     }
-    const outcome = runner.__buildAndSubmitTransaction(build, account, 100, sync, 0)
+    const outcome = runner.__buildAndSubmitTransaction(build, account, 100, sync, 0, canBuildAgain)
         .then(value => ({value}), error => ({error}))
     return {runner, builds, outcome}
 }
@@ -192,6 +193,155 @@ describe('a failed build is built again while its attempt lasts', () => {
         expect(error.message).toBe('Failed to submit transaction. See logs for details.')
         expect(builds.map(b => [b.at, b.fee])).toEqual([[0, 100], [0, 800]])
         expect(logger.warn).not.toHaveBeenCalled()
+    })
+
+    describe('a rejected build is built again while its check allows it', () => {
+        const failed = 'Failed to submit transaction. See logs for details.'
+
+        test('the check says yes: built again 5 s later at the same fee and maxTime, and the round lands', async () => {
+            const check = jest.fn(async () => true)
+            const {builds, outcome} = startRound([rejection, rejection, built], T, undefined, check)
+            await jest.advanceTimersByTimeAsync(11_000)
+            const {error} = await outcome
+            expect(error).toBeUndefined()
+            const maxTime = (T + 40_000) / 1000
+            expect(builds).toEqual([{at: 0, fee: 100, maxTime}, {at: 5_000, fee: 100, maxTime}, {at: 10_000, fee: 100, maxTime}])
+            expect(check).toHaveBeenCalledTimes(2)
+            expect(mockSubmit).toHaveBeenCalledTimes(1)
+            //one line of the rejection, not the contract's event log
+            expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({msg: 'Transaction build failed; building it again', submitAttempt: 0, reason: 'HostError: Error(Contract, #5)'}))
+        })
+
+        test('the check says no: nothing is built again in that attempt, with no pause and no warning', async () => {
+            const check = jest.fn(async () => false)
+            const {builds, outcome} = startRound([rejection], T, undefined, check)
+            await jest.advanceTimersByTimeAsync(0)
+            const {error} = await outcome
+            expect(error.message).toBe(failed)
+            expect(builds.map(b => [b.at, b.fee])).toEqual([[0, 100], [0, 800]])
+            expect(check).toHaveBeenCalledTimes(2)
+            expect(logger.warn).not.toHaveBeenCalled()
+        })
+
+        test('the round lands between a check and the next build: that build is rejected and the next check ends the attempt', async () => {
+            const check = jest.fn().mockResolvedValueOnce(true).mockResolvedValue(false)
+            const {builds, outcome} = startRound([rejection], T, undefined, check)
+            await jest.advanceTimersByTimeAsync(6_000)
+            const {error} = await outcome
+            expect(error.message).toBe(failed)
+            expect(builds.map(b => [b.at, b.fee])).toEqual([[0, 100], [5_000, 100], [5_000, 800]])
+            expect(check).toHaveBeenCalledTimes(3)
+        })
+
+        test('a check that fails means build again', async () => {
+            const check = jest.fn(async () => {
+                throw new Error('rpc down')
+            })
+            const {builds, outcome} = startRound([rejection, built], T, undefined, check)
+            await jest.advanceTimersByTimeAsync(6_000)
+            const {error} = await outcome
+            expect(error).toBeUndefined()
+            expect(builds.map(b => [b.at, b.fee])).toEqual([[0, 100], [5_000, 100]])
+        })
+
+        test('a check that hangs is cut after 15 s and means build again', async () => {
+            const {builds, outcome} = startRound([rejection, built], T, undefined, hang)
+            await jest.advanceTimersByTimeAsync(21_000) //the 15 s deadline, the 5 s pause, then the submission
+            const {error} = await outcome
+            expect(error).toBeUndefined()
+            expect(builds.map(b => [b.at, b.fee])).toEqual([[0, 100], [20_000, 100]])
+        })
+
+        test('a check never outlasts the attempt: hanging with 8 s left it ends with the attempt, and attempt 2 builds', async () => {
+            const sync = T - 32_000 //attempt 1 has 8 s left
+            const {builds, outcome} = startRound([rejection, built], sync, undefined, hang)
+            await jest.advanceTimersByTimeAsync(9_000)
+            const {error} = await outcome
+            expect(error).toBeUndefined()
+            expect(builds.map(b => [b.at, b.fee])).toEqual([[0, 100], [8_000, 800]])
+        })
+
+        test('attempt 1 runs out while the check keeps saying yes: attempt 2 goes on building, and nobody is asked when no build can follow', async () => {
+            const check = jest.fn(async () => true)
+            const {builds, outcome} = startRound([rejection, rejection, rejection, rejection,
+                rejection, rejection, rejection, rejection, built], T, undefined, check)
+            await jest.advanceTimersByTimeAsync(41_000)
+            const {error} = await outcome
+            expect(error).toBeUndefined()
+            expect(builds.filter(b => b.fee === 100).map(b => b.at)).toEqual([0, 5_000, 10_000, 15_000, 20_000, 25_000, 30_000, 35_000])
+            expect(builds.filter(b => b.fee === 800)).toEqual([{at: 35_000, fee: 800, maxTime: (T + 60_000) / 1000}])
+            expect(check).toHaveBeenCalledTimes(7) //the eighth build leaves 5 s: no pause fits
+        })
+
+        test('a rejection that never clears ends with the round: one error line for the attempt, as for any failed build', async () => {
+            const sync = T - 41_000 //a one-minute round in attempt 2: 19 s left
+            const {builds, outcome} = startRound([rejection], sync, undefined, jest.fn(async () => true))
+            await jest.advanceTimersByTimeAsync(20_000)
+            const {error} = await outcome
+            expect(error.message).toBe(failed)
+            expect(builds.map(b => b.at)).toEqual([0, 5_000, 10_000, 15_000])
+            expect(logger.warn).toHaveBeenCalledTimes(3)
+            expect(logger.error.mock.calls.filter(([e]) => e?.code === simulationRejectedCode)).toHaveLength(1)
+        })
+
+        test('a network failure after a rejection is built again like any other, and the check is not asked for it', async () => {
+            const check = jest.fn(async () => true)
+            const {builds, outcome} = startRound([rejection, networkFailure, built], T, undefined, check)
+            await jest.advanceTimersByTimeAsync(11_000)
+            const {error} = await outcome
+            expect(error).toBeUndefined()
+            expect(builds.map(b => [b.at, b.fee])).toEqual([[0, 100], [5_000, 100], [10_000, 100]])
+            expect(check).toHaveBeenCalledTimes(1)
+        })
+
+        test('a runner stopped during the pause after a rejection builds nothing more', async () => {
+            const {runner, builds, outcome} = startRound([rejection, built], T, undefined, jest.fn(async () => true))
+            await jest.advanceTimersByTimeAsync(1_000)
+            runner.stop()
+            await jest.advanceTimersByTimeAsync(5_000)
+            const {error} = await outcome
+            expect(error?.message).toBe(RunnerBase.runnerStoppedMessage)
+            expect(builds).toHaveLength(1)
+            expect(mockSubmit).not.toHaveBeenCalled()
+        })
+
+        test('a runner stopped while its check is running builds nothing more: no warning and no pause', async () => {
+            let answer = null
+            const check = jest.fn(() => new Promise(resolve => {
+                answer = resolve
+            }))
+            const {runner, builds, outcome} = startRound([rejection, built], T, undefined, check)
+            let settledAt = null
+            outcome.then(() => {
+                settledAt = Date.now() - T
+            })
+            await jest.advanceTimersByTimeAsync(1_000)
+            runner.stop()
+            answer(true)
+            await jest.advanceTimersByTimeAsync(6_000)
+            const {error} = await outcome
+            expect(error?.message).toBe(RunnerBase.runnerStoppedMessage)
+            expect(builds).toHaveLength(1)
+            expect(logger.warn).not.toHaveBeenCalled()
+            expect(settledAt).toBe(1_000)
+        })
+
+        test('the warning says what the check answered; a build that failed another way carries no such field', async () => {
+            const check = jest.fn()
+                .mockResolvedValueOnce('the round is not on chain yet')
+                .mockResolvedValueOnce(true)
+                .mockRejectedValueOnce(new Error('rpc down'))
+            const {outcome} = startRound([rejection, rejection, rejection, networkFailure, built], T, undefined, check)
+            await jest.advanceTimersByTimeAsync(21_000)
+            const {error} = await outcome
+            expect(error).toBeUndefined()
+            expect(logger.warn.mock.calls.map(([line]) => [line.reason, line.rejectionCheck])).toEqual([
+                ['HostError: Error(Contract, #5)', 'the round is not on chain yet'],
+                ['HostError: Error(Contract, #5)', 'allowed'],
+                ['HostError: Error(Contract, #5)', 'no answer'],
+                ['Failed to make request.', undefined]
+            ])
+        })
     })
 
     test('a HostError text without the rejection code is built again: the code is the signal', async () => {
