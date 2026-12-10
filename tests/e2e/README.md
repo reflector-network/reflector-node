@@ -24,7 +24,7 @@ per scenario to `tests/e2e/reports/`.
   (`docker pull` it) and `reflector-gateway-e2e:1.1.0`, built in the `../gateway` checkout with `node build.js` and
   `docker build -f docker/Dockerfile -t reflector-gateway-e2e:1.1.0 .` GW1 and GW2 skip when one is missing.
 - For the same three, a node image that tells old and new gateways apart and whose exchanges connector signs
-  requests (2.2.0-rc7 or later). An image built from a tree that pins an older connector cannot pass: GW1 and GW2
+  requests (2.2.0 or later). An image built from a tree that pins an older connector cannot pass: GW1 and GW2
   ask each node container and skip with that reason. GW1 and GW2 use the image the cluster runs (`E2E_IMAGE`,
   `reflector-node-dev` when it is not set); `gateway-checks.js` uses `E2E_IMAGE`, or `reflector-node-gwtest` when
   it is not set.

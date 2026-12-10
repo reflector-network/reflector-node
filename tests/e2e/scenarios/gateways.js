@@ -64,7 +64,7 @@ async function requires(ctx) {
             .then(out => out.split('\n').pop().trim(), () => 'an unknown version')
         if (!connector.endsWith(' true'))
             return `node${index} runs exchanges connector ${connector.replace(/ false$/, '')}, which cannot sign gateway requests: `
-                + '2.2.0-rc7 or later is needed (build the image with it, set E2E_IMAGE and bootstrap)'
+                + '2.2.0 or later is needed (build the image with it, set E2E_IMAGE and bootstrap)'
     }
     try {
         await gateways.createNetwork()

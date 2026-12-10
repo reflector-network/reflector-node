@@ -59,7 +59,7 @@ beforeEach(() => {
 
 describe('what GW1 and GW2 need', () => {
     //a node container answers the question about its connector with the version and whether it took a signing list
-    const signing = args => (args[0] === 'exec' && args.includes('node') ? '2.2.0-rc7 true' : '')
+    const signing = args => (args[0] === 'exec' && args.includes('node') ? '2.2.0 true' : '')
 
     test('nodes that tell the gateways apart and sign, both images and a reachable gateway network are enough', async () => {
         expect(await gw1.requires(context(signing))).toBeNull()
@@ -67,7 +67,7 @@ describe('what GW1 and GW2 need', () => {
     })
 
     test('a node whose exchanges connector cannot sign is named with its connector version', async () => {
-        const ctx = context(args => (args[0] === 'exec' && args.includes('node') ? (args[1] === 'node1' ? '2.2.0-rc6 false' : '2.2.0-rc7 true') : ''))
+        const ctx = context(args => (args[0] === 'exec' && args.includes('node') ? (args[1] === 'node1' ? '2.2.0-rc6 false' : '2.2.0 true') : ''))
         const reason = await gw1.requires(ctx)
         expect(reason).toContain('node1')
         expect(reason).toContain('2.2.0-rc6')
