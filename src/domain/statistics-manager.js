@@ -134,28 +134,26 @@ class StatisticsManager {
             const gatewayUrls = urls || [] //urls is null when no gateways are configured; this path never goes direct
 
             const metrics = []
-            const requests = []
             let answering = 0
+            //one at a time: the node allows two host lookups in flight and refuses a third (ssrf-validator.js), so
+            //asking every gateway at once refused the third and later ones named by a host, every minute
             for (let i = 0; i < gatewayUrls.length; i++) {
                 const currentGateway = gatewayUrls[i]
-                requests[i] =
-                        makeRequest(`${currentGateway}/metrics`,
-                            {
-                                headers: {'x-gateway-validation': gatewayValidationKey},
-                                timeout: 5000,
-                                validateSsrf: true
-                            })
-                            .then(response => {
-                                metrics[i] = response.data
-                                answering++
-                            })
-                            .catch(e => {
-                                metrics[i] = 'n/a'
-                                //the host only: a gateway url can carry a token in its path
-                                logger.warn({msg: 'Failed to send metrics data', host: loggableHost(currentGateway), err: e.safeMessage || e.message})
-                            })
+                try {
+                    const response = await makeRequest(`${currentGateway}/metrics`,
+                        {
+                            headers: {'x-gateway-validation': gatewayValidationKey},
+                            timeout: 5000,
+                            validateSsrf: true
+                        })
+                    metrics[i] = response.data
+                    answering++
+                } catch (e) {
+                    metrics[i] = 'n/a'
+                    //the host only: a gateway url can carry a token in its path
+                    logger.warn({msg: 'Failed to send metrics data', host: loggableHost(currentGateway), err: e.safeMessage || e.message})
+                }
             }
-            await Promise.all(requests)
             if (gateways)
                 this.__gateways = {configured: (gateways.configuredUrls || gatewayUrls).length, answering}
             const gatewaysMetrics = {

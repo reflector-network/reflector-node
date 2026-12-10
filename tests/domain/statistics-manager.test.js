@@ -64,6 +64,47 @@ describe('StatisticsManager gateway metrics', () => {
         expect(logger.addMetrics.mock.calls[0][0].gatewaysCount).toBe(1)
         expect(logger.addMetrics.mock.calls[0][0].metrics).toEqual(['n/a'])
     })
+
+    test('gateways are polled one at a time, so the two host lookups the node allows are enough for any number', async () => {
+        //asked all at once, the third and later gateways named by a host were refused by the node's own lookup cap
+        const urls = [1, 2, 3, 4].map(n => `https://gw${n}.example.com`)
+        let inFlight = 0
+        let peak = 0
+        makeRequest.mockImplementation(async url => {
+            peak = Math.max(peak, ++inFlight)
+            await new Promise(resolve => setTimeout(resolve, 5))
+            inFlight--
+            if (url.startsWith(urls[1]))
+                throw new Error('gateway down')
+            return {data: {from: url}}
+        })
+        container.settingsManager = {gateways: {urls, gatewayValidationKey: 'k'}}
+        await statisticsManager.__metricsWorker()
+        expect(peak).toBe(1)
+        expect(makeRequest.mock.calls.map(([url]) => url)).toEqual(urls.map(url => `${url}/metrics`))
+        const [{gatewaysCount, metrics}] = logger.addMetrics.mock.calls[0]
+        expect(gatewaysCount).toBe(4)
+        //one failure costs that gateway's entry only
+        expect(metrics).toEqual([{from: `${urls[0]}/metrics`}, 'n/a', {from: `${urls[2]}/metrics`}, {from: `${urls[3]}/metrics`}])
+    })
+
+    test('the answering count is kept when the gateways are polled one at a time', async () => {
+        const urls = [1, 2, 3].map(n => `https://gw${n}.example.com`)
+        let inFlight = 0
+        let peak = 0
+        makeRequest.mockImplementation(async url => {
+            peak = Math.max(peak, ++inFlight)
+            await new Promise(resolve => setTimeout(resolve, 5))
+            inFlight--
+            if (url.startsWith(urls[1]))
+                throw new Error('gateway down')
+            return {data: {}}
+        })
+        container.settingsManager = {statistics: {connectionIssues: []}, gateways: {urls, configuredUrls: urls, gatewayValidationKey: 'k'}}
+        await statisticsManager.__metricsWorker()
+        expect(peak).toBe(1)
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 2})
+    })
 })
 
 describe('StatisticsManager reports data fetches and gateway numbers', () => {
