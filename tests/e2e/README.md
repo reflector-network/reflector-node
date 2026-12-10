@@ -20,6 +20,18 @@ per scenario to `tests/e2e/reports/`.
   switches the token back, also when it fails.
 - S1 creates a subscription whose webhook is a new [webhook.site](https://webhook.site) endpoint: nodes refuse webhook
   urls on loopback and private addresses, so the endpoint must be public. The subscription is cancelled afterwards.
+- For GW1, GW2 and `gateway-checks.js`, two gateway images on this machine: `reflectornet/reflector-gateway:v1.0.7`
+  (`docker pull` it) and `reflector-gateway-e2e:1.1.0`, built in the `../gateway` checkout with `node build.js` and
+  `docker build -f docker/Dockerfile -t reflector-gateway-e2e:1.1.0 .` GW1 and GW2 skip when one is missing.
+- For the same three, a node image that tells old and new gateways apart and whose exchanges connector signs
+  requests (2.2.0-rc7 or later). An image built from a tree that pins an older connector cannot pass: GW1 and GW2
+  ask each node container and skip with that reason. GW1 and GW2 use the image the cluster runs (`E2E_IMAGE`,
+  `reflector-node-dev` when it is not set); `gateway-checks.js` uses `E2E_IMAGE`, or `reflector-node-gwtest` when
+  it is not set.
+- A node refuses a gateway at a private address, so the gateway containers run on a Docker network of their own,
+  `reflector-e2e-gw` (`203.0.114.0/24`), which the tests create and remove. The node containers reach it from the
+  host network; the host itself does not. The 1.0.7 image starts its gateway ten seconds after the container, and
+  the tests wait until every gateway answers.
 - A node adopts a config only when its own operator approved it, and that approval counts by the node's own key. It
   also needs the approvals of a majority: of the node set of the config the node holds or, for a joining node that
   holds none, of the applied config's own node set. N1 and N3 approve the applied config with the joining node's key
@@ -38,6 +50,8 @@ per scenario to `tests/e2e/reports/`.
 | `node tests/e2e/run.js --from U4` | From U4 on |
 | `node tests/e2e/run.js --list` | The catalogue |
 | `--withdraw-open` | Withdraws a proposal left open by an interrupted run before starting |
+| `node tests/e2e/run.js GW1 GW2` | Gives the first cluster node a 1.0.7 gateway, the second a 1.1.0 gateway and the third one of each, and checks that the exchanges feed keeps landing with every node's signature, that both gateways of the third node serve it, and that a webhook goes out through both. The nodes get their own gateway lists back afterwards |
+| `node tests/e2e/gateway-checks.js` | Needs no running cluster, only the first node home (for its keys), `../node-orchestrator` with its dependencies, `../admin-dashboard`, and Kraken's public API. Starts gateways of both versions and checks them with the node's own gateway code and exchanges connector in the node image, with the orchestrator's gateway check, and with the `docker run` line of the admin dashboard's script. One line per check, a report in `tests/e2e/reports/`, exit code 1 when a check fails. Ctrl-C removes its containers and network |
 
 The cluster state carries over between runs: each scenario works out its change from what the chain and the
 orchestrator hold, and skips with a reason when it cannot run (for example, no spare node key). Ctrl-C restores the

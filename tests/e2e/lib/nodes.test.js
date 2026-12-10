@@ -25,6 +25,21 @@ afterEach(() => {
 })
 
 describe('nodes', () => {
+    test('a failed docker call does not repeat a value handed to the container environment', async () => {
+        jest.resetModules()
+        jest.doMock('child_process', () => ({
+            execFile: (file, args, done) => done(new Error('exit 1'), '', 'cannot start with KEY=the-secret-value')
+        }))
+        try {
+            const failure = await require('./nodes')
+                .docker(['run', '-e', 'KEY=the-secret-value', '--env', 'OTHER=second-secret', '-e', 'EMPTY=', 'image'])
+                .catch(err => err)
+            expect(failure.message).toBe('docker run -e KEY=*** --env OTHER=*** -e EMPTY= image failed: cannot start with KEY=***')
+        } finally {
+            jest.dontMock('child_process')
+        }
+    })
+
     test('a container runs the image on the host network with the node home mounted', () => {
         expect(nodes.runArgs(1)).toEqual([
             'run', '-d', '--network', 'host',
