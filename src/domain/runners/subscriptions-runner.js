@@ -11,7 +11,7 @@ const container = require('../container')
 const logger = require('../../logger')
 const {getAccount} = require('../../utils')
 const {addManager, getManager, removeManager} = require('../subscriptions/subscriptions-data-manager')
-const {makeRequest, loggableHost} = require('../../utils/requests-helper')
+const {makeRequest, loggableHost, maxValidatedBodySize} = require('../../utils/requests-helper')
 const statisticsManager = require('../statistics-manager')
 const nodesManager = require('../nodes/nodes-manager')
 const MessageTypes = require('../../ws-server/handlers/message-types')
@@ -52,6 +52,26 @@ function shuffleArray(array) {
         array[j] = temp
     }
     return array
+}
+
+/**
+ * The notifications of a tick that fit one gateway request, from the first one on. The tick is cut and not split into
+ * several requests: every webhook body carries the tick's whole `events` list, so what a gateway sends for one tick
+ * grows with the square of its size, and the request limit is the only thing that bounds it.
+ * @param {any[]} notifications - notifications of the tick
+ * @param {number} envelopeBytes - size of the request body with no notification in it
+ * @returns {any[]} the leading notifications whose request body is at most maxValidatedBodySize
+ */
+function fitToRequest(notifications, envelopeBytes) {
+    let size = envelopeBytes
+    let count = 0
+    for (const notification of notifications) {
+        size += Buffer.byteLength(JSON.stringify(notification)) + (count > 0 ? 1 : 0) //and the comma before it
+        if (size > maxValidatedBodySize)
+            break
+        count++
+    }
+    return count === notifications.length ? notifications : notifications.slice(0, count)
 }
 
 class SubscriptionsRunner extends RunnerBase {
@@ -265,6 +285,21 @@ class SubscriptionsRunner extends RunnerBase {
 
         const verifier = container.settingsManager.appConfig.publicKey
         const contract = this.contractId
+
+        //a body over the limit is refused before it is sent, on every gateway, and the whole tick would be lost
+        const total = notifications.length
+        const envelopeBytes = Buffer.byteLength(JSON.stringify({notifications: [], events, root, verifier, contract}))
+        notifications = fitToRequest(notifications, envelopeBytes)
+        if (notifications.length < total) {
+            logger.error({
+                msg: 'Webhook notifications left out: the tick does not fit one gateway request',
+                contract: this.contractId,
+                notificationsCount: total,
+                leftOut: total - notifications.length
+            })
+            if (notifications.length === 0)
+                return
+        }
 
         const unusedGateways = shuffleArray([...gateways]) //clone the gateways array to avoid mutations, and shuffle it
 

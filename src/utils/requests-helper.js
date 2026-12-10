@@ -154,5 +154,7 @@ function loggableHost(url) {
 module.exports = {
     makeRequest,
     pinnedLookup,
-    loggableHost
+    loggableHost,
+    //the most a validated request sends or reads, in bytes
+    maxValidatedBodySize: maxResponseSize
 }
