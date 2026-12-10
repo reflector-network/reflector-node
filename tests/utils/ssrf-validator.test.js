@@ -366,3 +366,64 @@ describe('IPv4-translated addresses', () => {
         expect(() => validateGatewayUrl('https://[::ffff:0:7f00:1]')).toThrow('Gateway URL points at a private address')
     })
 })
+
+describe('validateSubscriberWebhookUrl: what a subscription may name as its webhook', () => {
+    const {validateSubscriberWebhookUrl} = require('../../src/utils/ssrf-validator')
+
+    test('an http or https url on a public host is accepted and returned parsed', () => {
+        expect(validateSubscriberWebhookUrl('https://hooks.example.com/notify?token=1').host).toBe('hooks.example.com')
+        expect(validateSubscriberWebhookUrl('http://8.8.8.8:8080/hook').port).toBe('8080')
+    })
+
+    test.each([
+        'http://127.0.0.1:8080/x',
+        'http://169.254.169.254/latest/meta-data/',
+        'http://[::1]:3000/',
+        'http://10.0.0.5/hook',
+        'http://2130706433/', //the url parser reads this as 127.0.0.1
+        'http://[::ffff:10.0.0.1]/'
+    ])('a private or reserved address written as an ip is refused: %s', url => {
+        expect(() => validateSubscriberWebhookUrl(url)).toThrow('Webhook url points at a private address')
+        try {
+            validateSubscriberWebhookUrl(url)
+        } catch (e) {
+            expect(e.safeMessage).toBe('Host is a private address')
+            expect(e.message).not.toMatch(/\d+\.\d+|::/) //the address itself stays out of the log line
+        }
+    })
+
+    test.each([
+        [['https://a.example/x']],
+        [['https://a.example/x', 'https://b.example/y']],
+        [null],
+        [undefined],
+        [42],
+        [{href: 'https://a.example/x'}]
+    ])('anything that is not a string is refused, though the url parser would read some of it: %j', url => {
+        expect(() => validateSubscriberWebhookUrl(url)).toThrow('Invalid webhook url')
+    })
+
+    test('a url longer than 2,048 characters is refused', () => {
+        const base = 'https://hooks.example.com/'
+        expect(validateSubscriberWebhookUrl(base + 'a'.repeat(2048 - base.length)).href).toHaveLength(2048)
+        expect(() => validateSubscriberWebhookUrl(base + 'a'.repeat(2049 - base.length))).toThrow('Invalid webhook url')
+    })
+
+    test('other schemes are refused as before', () => {
+        expect(() => validateSubscriberWebhookUrl('ftp://example.com/')).toThrow('Blocked URL scheme')
+        expect(() => validateSubscriberWebhookUrl('not-a-url')).toThrow('Invalid webhook url')
+    })
+
+    test('a host name passes whatever it resolves to: the gateway that connects is the one that can check it', () => {
+        expect(validateSubscriberWebhookUrl('http://localhost:8080/metrics').hostname).toBe('localhost')
+    })
+
+    test('validateWebhookUrl, which also checks the gateway urls the node requests, keeps its rules', () => {
+        //a gateway url of the permitted 2,048 characters plus the path the node appends
+        const gatewayRequest = 'https://gateway.example.com/' + 'a'.repeat(2048 - 28) + '/notifications'
+        expect(gatewayRequest.length).toBeGreaterThan(2048)
+        expect(validateWebhookUrl(gatewayRequest).pathname.endsWith('/notifications')).toBe(true)
+        //a private address is refused one step later, by resolveAndValidate, with a message its callers match on
+        expect(validateWebhookUrl('http://127.0.0.1:8080/x').hostname).toBe('127.0.0.1')
+    })
+})

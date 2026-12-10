@@ -25,7 +25,7 @@ jest.mock('../../../src/utils/rpc-helper', () => ({
 
 jest.mock('../../../src/utils/crypto-helper', () => ({decrypt: jest.fn()}))
 
-jest.mock('../../../src/utils/ssrf-validator', () => ({validateWebhookUrl: jest.fn()}))
+jest.mock('../../../src/utils/ssrf-validator', () => ({validateSubscriberWebhookUrl: jest.fn()}))
 
 jest.mock('@reflector/reflector-shared', () => ({
     getSubscriptions: jest.fn(),
@@ -56,7 +56,7 @@ const container = require('../../../src/domain/container')
 const dataSourcesManager = require('../../../src/domain/data-sources-manager')
 const {getLastContractEvents, getEventsLedgerInfo} = require('../../../src/utils/rpc-helper')
 const {decrypt} = require('../../../src/utils/crypto-helper')
-const {validateWebhookUrl} = require('../../../src/utils/ssrf-validator')
+const {validateSubscriberWebhookUrl} = require('../../../src/utils/ssrf-validator')
 const SubscriptionsSyncData = require('../../../src/domain/subscriptions/subscriptions-sync-data')
 const {
     SubscriptionContractManager,
@@ -106,7 +106,7 @@ beforeEach(() => {
     shared.getSubscriptions.mockResolvedValue([])
     shared.getSubscriptionsContractState.mockResolvedValue({lastSubscriptionId: 0n})
     shared.Asset.mockImplementation((type, code) => ({type, code, isContractId: false}))
-    validateWebhookUrl.mockImplementation(() => undefined) //no-op by default
+    validateSubscriberWebhookUrl.mockImplementation(() => undefined) //no-op by default
     SubscriptionsSyncData.mockImplementation(data => ({
         __data: data,
         timestamp: data?.timestamp ?? 0,
@@ -157,10 +157,10 @@ describe('getWebhook (exercised via ensureWebhooksDecrypted)', () => {
         ])
     })
 
-    test('key present + validateWebhookUrl rejects one URL → keeps the rest', async () => {
+    test('key present + validateSubscriberWebhookUrl rejects one URL → keeps the rest', async () => {
         container.settingsManager.clusterSecretObject = {fake: 'key'}
         decrypt.mockResolvedValue(new TextEncoder().encode('https://good.example,bad-scheme://x'))
-        validateWebhookUrl.mockImplementation((url) => {
+        validateSubscriberWebhookUrl.mockImplementation((url) => {
             if (!url.startsWith('https://'))
                 throw new Error('blocked scheme')
         })
@@ -225,6 +225,29 @@ describe('getWebhook (exercised via ensureWebhooksDecrypted)', () => {
             for (const fragment of ['hunter2', 'subscriber', 'hooks.example', 'token', 's3cret', 'oops', 'https', '[h', '"['])
                 expect(logged).not.toContain(fragment)
         }
+    })
+
+    test('a webhook that cannot be delivered is left out when the subscription is loaded, and the log names the subscription', async () => {
+        //with the real rules: these urls used to be accepted here and sent to every gateway on every trigger
+        const logger = require('../../../src/logger')
+        validateSubscriberWebhookUrl.mockImplementation(jest.requireActual('../../../src/utils/ssrf-validator').validateSubscriberWebhookUrl)
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
+        decrypt.mockResolvedValue(new TextEncoder().encode(JSON.stringify([
+            {url: 'http://127.0.0.1:8080/x'},
+            {url: 'http://169.254.169.254/latest/meta-data/'},
+            {url: ['https://array.example/x']},
+            {url: 'https://good.example/hook'}
+        ])))
+        logger.error.mockClear()
+        const mgr = new SubscriptionContractManager('c1')
+        const webhook = await decryptThrough(mgr, Buffer.from([1]))
+        expect(webhook).toEqual([{url: 'https://good.example/hook'}])
+        expect(logger.error).toHaveBeenCalledTimes(3)
+        for (const [entry] of logger.error.mock.calls)
+            expect(entry).toMatchObject({msg: 'Invalid webhook URL for subscription', contract: 'c1'})
+        expect(logger.error.mock.calls.map(([entry]) => entry.err)).toEqual([
+            'Webhook url points at a private address', 'Webhook url points at a private address', 'Invalid webhook url'
+        ])
     })
 })
 

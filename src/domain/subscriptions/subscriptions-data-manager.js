@@ -2,7 +2,7 @@ const {getSubscriptions, Asset, AssetType, getSubscriptionsContractState, compar
 const {scValToNative} = require('@stellar/stellar-sdk')
 const {getLastContractEvents, getEventsLedgerInfo} = require('../../utils/rpc-helper')
 const {decrypt} = require('../../utils/crypto-helper')
-const {validateWebhookUrl} = require('../../utils/ssrf-validator')
+const {validateSubscriberWebhookUrl} = require('../../utils/ssrf-validator')
 const logger = require('../../logger')
 const container = require('../container')
 const dataSourceManager = require('../data-sources-manager')
@@ -101,7 +101,7 @@ async function getWebhook(id, webhookBuffer, contractId) {
         for (const webhookItem of webhook) {
             if (webhookItem.url) {
                 try {
-                    validateWebhookUrl(webhookItem.url)
+                    validateSubscriberWebhookUrl(webhookItem.url)
                     verifiedWebhook.push(webhookItem)
                 } catch (e) {
                     logger.error({msg: 'Invalid webhook URL for subscription', subscriptionId: id, contract: contractId, err: e.message})

@@ -184,6 +184,37 @@ function validateWebhookUrl(urlString) {
     return parsed
 }
 
+//the most a gateway accepts for one webhook url
+const maxWebhookUrlLength = 2048
+
+/**
+ * What a subscription may name as its webhook, checked when the subscription is loaded. With gateways configured the
+ * node hands the url over as it is and never resolves its host, so this refuses what can be read off the url itself:
+ * a value that is not a string, one that is too long, and a private or reserved address written as an ip. A host name
+ * passes whatever it resolves to: only the machine that connects can check that, and it is the gateway.
+ * These rules are not in validateWebhookUrl, because resolveAndValidate calls that one for every request the node
+ * pins, the ones to `<gateway>/notifications` included, which are longer than a webhook may be.
+ * @param {any} url - webhook url as the subscriber stored it
+ * @returns {URL}
+ */
+function validateSubscriberWebhookUrl(url) {
+    if (typeof url !== 'string' || url.length > maxWebhookUrlLength) {
+        //the url parser would read an array as its only element, and a gateway would then drop it
+        const error = new Error('Invalid webhook url')
+        error.safeMessage = 'Invalid url'
+        throw error
+    }
+    const parsed = validateWebhookUrl(url)
+    //the parser has already turned spellings such as http://2130706433/ into 127.0.0.1
+    const host = unbracketHost(parsed.hostname)
+    if (net.isIP(host) && isPrivateIP(host)) {
+        const error = new Error('Webhook url points at a private address') //the address stays out of the log
+        error.safeMessage = 'Host is a private address'
+        throw error
+    }
+    return parsed
+}
+
 /**
  * The error an aborted deadline reports. The reason the signal carries is preferred when it has a safeMessage, so the
  * caller sees why the budget ended rather than a generic cancellation; otherwise the error always carries one.
@@ -258,4 +289,13 @@ async function resolveAndValidate(urlString, options = {}) {
     return {url: parsed, resolvedIp: ip}
 }
 
-module.exports = {validateWebhookUrl, resolveAndValidate, isPrivateIP, unbracketHost, toIPv6Bytes, validateGatewayUrl, maxGatewayUrls}
+module.exports = {
+    validateWebhookUrl,
+    validateSubscriberWebhookUrl,
+    resolveAndValidate,
+    isPrivateIP,
+    unbracketHost,
+    toIPv6Bytes,
+    validateGatewayUrl,
+    maxGatewayUrls
+}

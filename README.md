@@ -153,6 +153,10 @@ private. The list lives in `gateways.json` in the home directory and is pushed f
 - A gateway named by a hostname is checked by its name only. If the name resolves to a private or reserved address,
   exchanges price fetches still go through it while webhooks and metrics through it are refused. Name gateways by a
   public address or by a hostname you control.
+- A subscription's webhook URL is checked when the subscription is loaded: a string of at most 2048 characters, `http:`
+  or `https:`, not a private or reserved IP literal. A URL that fails is left out and logged with the subscription id.
+  What a hostname resolves to is checked where the connection is made: by the node when it posts directly, by the
+  gateway otherwise.
 - To check a file against these rules: `node src/utils/check-gateways.js <home>/gateways.json` (in the image:
   `/reflector-node/app/utils/check-gateways.js`). It prints the state (`none`, `usable` or `unusable`) and each
   problem by position and host, never a whole URL. It exits 1 when the list is unusable or any entry is refused, and
