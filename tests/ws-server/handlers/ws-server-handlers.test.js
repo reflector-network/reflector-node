@@ -293,6 +293,33 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
         expect(result).toEqual({urls: ['ftp://plain.example.com'], challenge: 'challenge', unusable: true})
     })
 
+    test('the reply carries the list and the challenge, never a key', () => {
+        const handler = new GatewaysGetHandler()
+        const reply = () => handler.handle({}, {
+            data: {
+                signature: 'signature',
+                data: {payload: 'https://gateway.example.com?nonce=1'}
+            }
+        })
+        //both keys sit next to the list in the settings
+        const keys = {gatewayValidationKey: 'key-one-value', gatewaySigningKey: 'key-two-value'}
+        const replies = []
+
+        settingsManager.gateways = {urls: ['https://gw.example.com'], configuredUrls: ['https://gw.example.com'], challenge: 'challenge', ...keys}
+        replies.push(reply())
+        expect(replies[0]).toStrictEqual({urls: ['https://gw.example.com'], challenge: 'challenge'})
+
+        settingsManager.gateways = {urls: [], configuredUrls: ['ftp://gw.example.com'], challenge: 'challenge', ...keys}
+        replies.push(reply())
+        expect(replies[1]).toStrictEqual({urls: ['ftp://gw.example.com'], challenge: 'challenge', unusable: true})
+
+        settingsManager.gateways = {urls: null, configuredUrls: [], challenge: 'challenge', ...keys}
+        replies.push(reply())
+        expect(replies[2]).toStrictEqual({urls: [], challenge: 'challenge'})
+
+        expect(JSON.stringify(replies)).not.toMatch(/key-one-value|key-two-value/)
+    })
+
     test('accepts valid gateway post and applies new gateway values', () => {
         const handler = new GatewaysPostHandler()
         const payload = {nonce: 1, urls: ['https://new.example.com'], challenge: 'new-challenge'}

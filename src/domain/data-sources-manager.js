@@ -106,6 +106,13 @@ function __deleteConnection(name) {
 
 class DataSourcesManager extends IssuesContainer {
     /**
+     * The connector in use was found unable to sign gateway requests, and that was logged
+     * @type {boolean}
+     * @private
+     */
+    __unsignedConnectorReported = false
+
+    /**
      * @param {DataSource[]} dataSources - data sources
      * @param {string} homeDir - node home directory; a `cache` subfolder is used for connector on-disk caches
      */
@@ -126,17 +133,28 @@ class DataSourcesManager extends IssuesContainer {
     }
 
     /**
-     * @param {{urls: ?Array<string>, gatewayValidationKey: string}} gateways - gateways list
+     * Hands the gateways to the exchanges connector: key 1, which it sends to the gateways in key mode, and key 2 with
+     * the gateways that get signed requests. Key 2 only signs; the connector never sends it.
+     * @param {{urls: ?Array<string>, gatewayValidationKey: string, gatewaySigningKey: string}} gateways - gateways object
+     * @param {string[]} [signedUrls] - the gateways of the list that get signed requests
+     * @returns {boolean} whether the connector took the signing list; an older connector ignores it and answers nothing
      */
-    setGateways(gateways) {
-        const {urls, gatewayValidationKey} = gateways || {}
+    setGateways(gateways, signedUrls = []) {
+        const {urls, gatewayValidationKey, gatewaySigningKey} = gateways || {}
         const exchanges = this.get(exchangesDataSourceName)
         if (!exchanges?.instance?.setGateway) {
             //a backstop only: the default entry above always carries an instance, so reaching this is a defect
             logger.error({msg: 'Exchanges data source has no gateway-capable instance; the gateway list was not applied'})
-            return
+            return false
         }
-        exchanges.instance.setGateway(toConnectorGateways(urls), gatewayValidationKey)
+        const signing = {key: gatewaySigningKey, urls: signedUrls}
+        const tookSigningList = exchanges.instance.setGateway(toConnectorGateways(urls), gatewayValidationKey, false, signing) === true
+        if (!tookSigningList && !this.__unsignedConnectorReported) {
+            //such a connector sends key 1 to every gateway, and a gateway from 1.1.0 on refuses it
+            this.__unsignedConnectorReported = true
+            logger.error({msg: 'The exchanges connector in use cannot sign gateway requests: new gateways will refuse its price requests. Update the connector'})
+        }
+        return tookSigningList
     }
 
     /**

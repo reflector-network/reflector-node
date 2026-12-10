@@ -98,7 +98,7 @@ describe('SettingsManager.init with a gateways.json it cannot use', () => {
             //configured but none usable - the data source manager receives [] and hands the exchanges connector [null]
             expect(manager.gateways.urls).toEqual([])
             expect(dataSourcesManager.setGateways).toHaveBeenCalledTimes(1)
-            expect(dataSourcesManager.setGateways).toHaveBeenLastCalledWith(manager.gateways)
+            expect(dataSourcesManager.setGateways).toHaveBeenLastCalledWith(manager.gateways, [])
             //the operator's file is not rewritten as "no gateways configured"
             expect(fs.readFileSync(gatewaysPath, 'utf8')).toBe(content)
             //one error, naming the file: the placeholder state is never run through validation, which would add a second

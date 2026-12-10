@@ -27,6 +27,8 @@ jest.mock('@reflector/reflector-exchanges-connector', () => (
     }
 ))
 jest.mock('../../../src/domain/nodes/nodes-manager', () => ({broadcast: jest.fn(), setNodes: jest.fn(), sendTo: jest.fn(), getConnectedNodes: jest.fn(() => [])}))
+//applying a list starts settling the gateway modes, which would ask the gateways over the network
+jest.mock('../../../src/domain/gateway-modes', () => Object.assign(jest.requireActual('../../../src/domain/gateway-modes'), {probeDue: jest.fn(() => Promise.resolve())}))
 
 const {Asset} = require('@reflector/reflector-shared')
 const logger = require('../../../src/logger')

@@ -270,6 +270,11 @@ function lookupWithin(host, signal) {
     })
 }
 
+//the reason a request is refused with when its host resolves to a private or reserved address, before anything is sent.
+//It is the only mark of that refusal on the error, and the gateway modes (domain/gateway-modes.js) read it to tell a
+//gateway the node may not ask from one that did not answer, so the text lives here once
+const privateAddressMessage = 'Host resolves to a private address'
+
 /**
  * Resolve the host and refuse a private or reserved answer. An IP literal is checked directly, which covers a
  * bracketed IPv6 literal without reconstructing the url.
@@ -283,7 +288,7 @@ async function resolveAndValidate(urlString, options = {}) {
     const ip = net.isIP(host) ? host : await lookupWithin(host, options.signal)
     if (isPrivateIP(ip)) {
         const error = new Error(`SSRF blocked: ${host} resolved to private IP ${ip}`)
-        error.safeMessage = 'Host resolves to a private address'
+        error.safeMessage = privateAddressMessage
         throw error
     }
     return {url: parsed, resolvedIp: ip}
@@ -297,5 +302,6 @@ module.exports = {
     unbracketHost,
     toIPv6Bytes,
     validateGatewayUrl,
-    maxGatewayUrls
+    maxGatewayUrls,
+    privateAddressMessage
 }

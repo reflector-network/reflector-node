@@ -1,8 +1,10 @@
 const {mapToPlainObject, ContractTypes} = require('@reflector/reflector-shared')
 const nodesManager = require('../domain/nodes/nodes-manager')
 const logger = require('../logger')
-const {makeRequest, loggableHost} = require('../utils/requests-helper')
+const {loggableHost} = require('../utils/requests-helper')
+const {gatewayRequest} = require('../utils/gateway-request')
 const container = require('./container')
+const gatewayModes = require('./gateway-modes')
 const fetchRecords = require('./prices/fetch-records')
 
 class ContractStatistics {
@@ -129,8 +131,17 @@ class StatisticsManager {
 
     async __metricsWorker() {
         try {
+            //the modes are settled first: a key-mode gateway due for its hourly signed try and whatever an earlier
+            //settling left undone are asked here, and a probe still running for a gateway that refused a request (it
+            //starts at the refusal) is waited for, so this round's requests already go by the settled modes. A failure
+            //does not cost the round: it polls by the modes as they are
+            try {
+                await gatewayModes.probeDue()
+            } catch (err) {
+                logger.warn({msg: 'Gateway modes could not be settled; the next metrics round tries again', err: err?.message})
+            }
             const gateways = container?.settingsManager?.gateways
-            const {urls, gatewayValidationKey} = gateways || {}
+            const {urls} = gateways || {}
             const gatewayUrls = urls || [] //urls is null when no gateways are configured; this path never goes direct
 
             const metrics = []
@@ -140,12 +151,8 @@ class StatisticsManager {
             for (let i = 0; i < gatewayUrls.length; i++) {
                 const currentGateway = gatewayUrls[i]
                 try {
-                    const response = await makeRequest(`${currentGateway}/metrics`,
-                        {
-                            headers: {'x-gateway-validation': gatewayValidationKey},
-                            timeout: 5000,
-                            validateSsrf: true
-                        })
+                    //signed, or with key 1 in the header, by the gateway's mode
+                    const response = await gatewayRequest(currentGateway, '/metrics')
                     metrics[i] = response.data
                     answering++
                 } catch (e) {

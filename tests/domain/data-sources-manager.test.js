@@ -10,6 +10,8 @@ const mockForexInits = []
 const mockExchangesInits = []
 const mockMkdirCalls = []
 const mockSetGatewayCalls = []
+//what the stand-in connector's setGateway answers: true for a connector that signs, nothing for an older one
+let mockSetGatewayResult
 
 jest.mock('fs', () => ({
     mkdirSync: jest.fn((...args) => {
@@ -40,6 +42,7 @@ jest.mock('@reflector/reflector-exchanges-connector', () => (
         //eslint-disable-next-line class-methods-use-this
         setGateway(...args) {
             mockSetGatewayCalls.push(args)
+            return mockSetGatewayResult
         }
     }
 ))
@@ -143,26 +146,63 @@ describe('DataSourcesManager.setDataSources', () => {
 })
 
 describe('DataSourcesManager.setGateways', () => {
+    const unsignedConnectorMessage = 'The exchanges connector in use cannot sign gateway requests: new gateways will refuse its price requests. Update the connector'
+    const keys = {gatewayValidationKey: 'key-1', gatewaySigningKey: 'key-2'}
+
     beforeEach(async () => {
         mockSetGatewayCalls.length = 0
+        mockSetGatewayResult = true
         await dataSourcesManager.setDataSources([makeSource('exchanges', undefined)], '/h')
     })
 
     test('no gateways configured reaches the connector as null, the one state that may go direct', () => {
-        dataSourcesManager.setGateways({urls: null, gatewayValidationKey: 'k'})
-        expect(mockSetGatewayCalls).toEqual([[null, 'k']])
+        dataSourcesManager.setGateways({urls: null, ...keys})
+        expect(mockSetGatewayCalls).toEqual([[null, 'key-1', false, {key: 'key-2', urls: []}]])
     })
 
     test('usable gateways reach the connector unchanged', () => {
-        dataSourcesManager.setGateways({urls: ['https://gw-a.example', 'https://gw-b.example'], gatewayValidationKey: 'k'})
-        expect(mockSetGatewayCalls).toEqual([[['https://gw-a.example', 'https://gw-b.example'], 'k']])
+        dataSourcesManager.setGateways({urls: ['https://gw-a.example', 'https://gw-b.example'], ...keys}, ['https://gw-a.example'])
+        expect(mockSetGatewayCalls).toEqual([[['https://gw-a.example', 'https://gw-b.example'], 'key-1', false, {key: 'key-2', urls: ['https://gw-a.example']}]])
     })
 
     test('configured but none usable reaches the connector as [null], never as []', () => {
         //[] is "no gateways configured" on the connector side and would send price fetches direct, exposing the
         //node address to every exchange; [null] is a configured list with no usable entry, which fails closed
-        dataSourcesManager.setGateways({urls: [], gatewayValidationKey: 'k'})
-        expect(mockSetGatewayCalls).toEqual([[[null], 'k']])
+        dataSourcesManager.setGateways({urls: [], ...keys})
+        expect(mockSetGatewayCalls).toEqual([[[null], 'key-1', false, {key: 'key-2', urls: []}]])
+    })
+
+    test('the connector gets key 1, and key 2 with the signed urls', () => {
+        const result = dataSourcesManager.setGateways({urls: ['http://a', 'http://b'], ...keys}, ['http://b'])
+        expect(mockSetGatewayCalls).toEqual([[['http://a', 'http://b'], 'key-1', false, {key: 'key-2', urls: ['http://b']}]])
+        expect(result).toBe(true)
+    })
+
+    test('a connector that does not answer true is reported once', () => {
+        jest.isolateModules(() => {
+            //a fresh manager, so nothing an earlier test handed over counts
+            const freshManager = require('../../src/domain/data-sources-manager')
+            const logger = require('../../src/logger')
+            logger.error.mockClear()
+            mockSetGatewayResult = undefined
+            const gateways = {urls: ['http://a', 'http://b'], ...keys}
+
+            expect(freshManager.setGateways(gateways, ['http://b'])).toBe(false)
+            expect(freshManager.setGateways(gateways, ['http://b'])).toBe(false)
+
+            expect(mockSetGatewayCalls).toHaveLength(2)
+            expect(logger.error.mock.calls).toEqual([[{msg: unsignedConnectorMessage}]])
+            expect(JSON.stringify(logger.error.mock.calls)).not.toContain('key-2')
+        })
+    })
+
+    test('no gateways configured, and none usable, reach the connector as before', () => {
+        expect(dataSourcesManager.setGateways({urls: null, ...keys})).toBe(true)
+        expect(dataSourcesManager.setGateways({urls: [], ...keys})).toBe(true)
+        expect(mockSetGatewayCalls).toEqual([
+            [null, 'key-1', false, {key: 'key-2', urls: []}],
+            [[null], 'key-1', false, {key: 'key-2', urls: []}]
+        ])
     })
 })
 
@@ -172,11 +212,11 @@ describe('DataSourcesManager default exchanges entry', () => {
         jest.isolateModules(() => {
             //a fresh manager: setDataSources has never run, so only the default entry exists
             const freshManager = require('../../src/domain/data-sources-manager')
-            freshManager.setGateways({urls: [], gatewayValidationKey: 'k'})
+            freshManager.setGateways({urls: [], gatewayValidationKey: 'key-1', gatewaySigningKey: 'key-2'})
             //the default entry is stored under the same key a registered source uses, so every reader finds it
             expect(typeof freshManager.get('exchanges').instance.setGateway).toBe('function')
             expect(freshManager.get('exchanges').provider).toBe(undefined)
         })
-        expect(mockSetGatewayCalls).toEqual([[[null], 'k']])
+        expect(mockSetGatewayCalls).toEqual([[[null], 'key-1', false, {key: 'key-2', urls: []}]])
     })
 })

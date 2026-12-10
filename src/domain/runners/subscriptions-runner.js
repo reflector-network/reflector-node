@@ -12,6 +12,7 @@ const logger = require('../../logger')
 const {getAccount} = require('../../utils')
 const {addManager, getManager, removeManager} = require('../subscriptions/subscriptions-data-manager')
 const {makeRequest, loggableHost, maxValidatedBodySize} = require('../../utils/requests-helper')
+const {gatewayRequest} = require('../../utils/gateway-request')
 const {validateSubscriberWebhookUrl} = require('../../utils/ssrf-validator')
 const statisticsManager = require('../statistics-manager')
 const nodesManager = require('../nodes/nodes-manager')
@@ -290,7 +291,7 @@ class SubscriptionsRunner extends RunnerBase {
 
             logger.debug({msg: 'Payload approved. Sending webhook data', contract: this.contractId, timestamp})
             const {settingsManager} = container
-            const {urls, gatewayValidationKey} = settingsManager.gateways
+            const {urls} = settingsManager.gateways
             const notifications = []
             for (let i = 0; i < eventItems.length; i++) {
                 const eventItem = eventItems[i]
@@ -301,7 +302,7 @@ class SubscriptionsRunner extends RunnerBase {
             if (urls === null) { //no gateways configured at all - a direct post is the only route there is
                 this.__postNotifications(notifications, events, root)
             } else if (urls.length > 0) {
-                this.__postNotificationsViaGateway(urls, gatewayValidationKey, notifications, events, root)
+                this.__postNotificationsViaGateway(urls, notifications, events, root)
             } else {
                 //gateways are configured and none of them is usable. Posting directly here would reveal the node
                 //address to the subscriber's endpoint, which is what the gateways exist to prevent, so the tick's
@@ -315,7 +316,16 @@ class SubscriptionsRunner extends RunnerBase {
         }
     }
 
-    async __postNotificationsViaGateway(gateways, gatewayValidationKey, notifications, events, root) {
+    /**
+     * Posts the tick's notifications to gateways in random order until two have taken them. Each gateway is asked once,
+     * the way its mode says; one that refused or whose answer could not be verified may still have delivered the batch,
+     * so it is passed over and the next gateway is tried.
+     * @param {string[]} gateways - usable gateway urls
+     * @param {any[]} notifications - notifications of the tick
+     * @param {string[]} events - trigger event hashes
+     * @param {string} root - composed trigger events hash
+     */
+    async __postNotificationsViaGateway(gateways, notifications, events, root) {
 
         const verifier = container.settingsManager.appConfig.publicKey
         const contract = this.contractId
@@ -344,22 +354,18 @@ class SubscriptionsRunner extends RunnerBase {
         while (successfulGateways.length < 2 && unusedGateways.length > 0) {
             const currentGateway = unusedGateways.shift() //get the first gateway from the shuffled array
             try {
-                await makeRequest(`${currentGateway}/notifications`,
-                    {
-                        method: 'POST',
-                        headers: {'x-gateway-validation': gatewayValidationKey},
-                        data: {
-                            notifications,
-                            events,
-                            root,
-                            verifier,
-                            contract
-                        },
-                        timeout: 5000,
-                        //resolved, checked and pinned like a subscriber webhook; config-time validation only sees the
-                        //url, not what its host resolves to
-                        validateSsrf: true
-                    })
+                //signed, or with key 1 in the header, by the gateway's mode; resolved, checked and pinned like a
+                //subscriber webhook, as config-time validation only sees the url, not what its host resolves to
+                await gatewayRequest(currentGateway, '/notifications', {
+                    method: 'POST',
+                    data: {
+                        notifications,
+                        events,
+                        root,
+                        verifier,
+                        contract
+                    }
+                })
                 successfulGateways.push(currentGateway)
             } catch (e) {
                 logger.debug({msg: 'Failed to send webhook data to gateway', host: loggableHost(currentGateway), err: e.safeMessage || e.message})

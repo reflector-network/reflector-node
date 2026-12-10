@@ -149,23 +149,74 @@ private. The list lives in `gateways.json` in the home directory and is pushed f
   exchanges price fetches on that node rather than sending them directly. The node reports it to the orchestrator as a
   connection issue, and the dashboard marks the list unusable. When half the nodes or more are in that state the
   exchanges feed stops for the whole cluster.
-- `http` gateways are accepted; prefer `https`, because with `http` the gateway validation token travels in plaintext.
-- A gateway named by a hostname is checked by its name only. If the name resolves to a private or reserved address,
-  exchanges price fetches still go through it while webhooks and metrics through it are refused. Name gateways by a
-  public address or by a hostname you control.
+- `http` gateways are accepted; prefer `https`. With `http`, the token sent to a gateway before 1.1.0 travels in
+  plaintext, and everything sent to any gateway can be read on the way.
+- A gateway named by a hostname is checked by its name only. The node itself sends nothing to a private or reserved
+  address, so it cannot ask a gateway whose name resolves to one which key the gateway holds. An old gateway (see "Old
+  and new gateways" below) at such an address keeps getting the token and serves exchange requests only; webhooks and
+  metrics through it are refused. The node writes
+  `Gateway is at a private address: the node cannot ask it, so it gets the key and serves exchange requests only`
+  (warn) once and asks the gateway again once an hour. A new gateway must be reachable at a public address, because
+  the node has to ask it which key it holds. Name gateways by a public address or by a hostname you control.
 - A subscription's webhook URL is checked when the subscription is loaded: a string of at most 2048 characters, `http:`
   or `https:`, not a private or reserved IP literal. A URL that fails is left out and logged with the subscription id.
   What a hostname resolves to is checked where the connection is made: by the node when it posts directly, by the
   gateway otherwise.
-- A webhook that answers with a redirect is followed, up to 2 times, by the gateway or, without gateways, by the node,
-  with the same rules: after a `301`, `302`, `307` or `308` the same body is posted to the new address, a `303` is not
-  followed, the target is checked like a webhook URL and the address it resolves to like any other, and all of it
-  shares the 5 s of one post.
+- A webhook that answers with a redirect is followed, up to 2 times, by a gateway from 1.1.0 on or, without gateways,
+  by the node, with the same rules: after a `301`, `302`, `307` or `308` the same body is posted to the new address,
+  a `303` is not followed, the target is checked like a webhook URL and the address it resolves to like any other, and
+  all of it shares the 5 s of one post.
 - To check a file against these rules: `node src/utils/check-gateways.js <home>/gateways.json` (in the image:
   `/reflector-node/app/utils/check-gateways.js`). It prints the state (`none`, `usable` or `unusable`) and each
   problem by position and host, never a whole URL. It exits 1 when the list is unusable or any entry is refused, and
   when the file does not exist unless `--missing-ok` is given for a node that has none; even then the home directory
   must exist, so a mistyped home still fails. It checks IP literals only, not what a hostname resolves to.
+
+### Old and new gateways
+
+A gateway of version 1.1.0 or later is a new gateway. You create it with the script of the admin dashboard. It takes
+signed requests only. A gateway before 1.1.0 is an old gateway. It checks a token that the node sends in the
+`x-gateway-validation` header.
+
+- The node makes two keys from the `challenge` in `gateways.json`. The first is the token for old gateways. The second
+  only signs requests to new gateways. The node never sends the second key to anyone.
+- The node finds out by itself which gateway is which. There is no setting. It asks each gateway for its version with
+  a signed request. A gateway that answers with a valid signature gets signed requests from then on. A gateway that
+  refuses, or answers without a signature, and then accepts the token gets the token, as before.
+- This happens right after a start and after every change of the list. It happens again as soon as a gateway refuses
+  a request of the node. A gateway that gets the token is asked again with a signed request once an hour, so an old
+  gateway that you replace is found without a restart.
+- A gateway that has once given a correctly signed answer is never sent the token again, until the node restarts or
+  the challenge changes. A gateway that is taken out of the list and put back is asked again.
+- The clock of the node and the clock of a new gateway must be within 120 seconds of each other. If they are not, the
+  gateway refuses the signed requests. Keep both clocks on time.
+- A webhook batch still goes to two gateways. A gateway that refuses is passed over.
+
+The node writes these lines to its log:
+
+- `Gateway mode` (info) with the `host` and the `mode`: `signed` or `key`. `signed` means the gateway is new. `key`
+  means it gets the token. No action is needed.
+- `Gateway is outdated: create it again with the current script of the admin dashboard` (warn), with the `version` of
+  the gateway and the `required` version. The gateway still works with the token, but it is an old version. Replace it as described below.
+- `Gateway refuses both keys: wrong key, clock more than 2 minutes off, or not a gateway. A gateway started with the old key has to be created again with the current script of the admin dashboard` (warn),
+  with the `reason`. Check that the address is the gateway's, that the challenge is the one the gateway was created
+  with, and that the clocks agree. If the gateway was created with an old key, create it again. Requests to that
+  gateway keep being refused until it is fixed. The line is written once for as long as this lasts, not at every
+  refusal.
+- `Gateway modes could not be settled; the next metrics round tries again` (warn). The node could not hand the gateway
+  list to its exchanges connector. No action is needed unless it repeats. Then the `err` of the line gives the reason.
+- `The exchanges connector in use cannot sign gateway requests: new gateways will refuse its price requests. Update the connector` (error).
+  Update the node to a release that has a newer exchanges connector.
+
+To replace an old gateway:
+
+1. Update the node to 0.14.0 or later first.
+2. On the gateway's server, remove the container.
+3. Run the `docker run` line of the dashboard's script. The address and the challenge stay the same, so
+   `gateways.json` does not change.
+
+Before you return a node to a version below 0.14.0, remove its new gateways from the list. Such a node cannot use
+them and loses a share of its exchange requests.
 
 ## Removing an exchange
 

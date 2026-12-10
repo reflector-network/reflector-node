@@ -40,6 +40,11 @@ describe('secrets never reach a log line', () => {
         expect(written).toContain('[redacted]')
     })
 
+    test('a field named gatewaySigningKey is censored in a log record', () => {
+        logger.info({msg: 'x', gatewaySigningKey: 'plain-signing-value'})
+        expect(combined()).not.toContain('plain-signing-value')
+    })
+
     test('an axios error keeps its status and host, and loses its headers, body and full url', () => {
         const err = new Error('Request failed with status code 500')
         err.isAxiosError = true

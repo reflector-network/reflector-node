@@ -7,9 +7,16 @@ jest.mock('../../src/domain/data-sources-manager', () => ({
     has: jest.fn(() => true),
     issues: []
 }))
+//the modes are real, but no gateway is ever asked from this file: applying a list starts settling them
+jest.mock('../../src/domain/gateway-modes', () => {
+    const gatewayModes = jest.requireActual('../../src/domain/gateway-modes')
+    gatewayModes.probeDue = jest.fn(() => Promise.resolve())
+    return gatewayModes
+})
 
 const SettingsManager = require('../../src/domain/settings-manager')
 const dataSourcesManager = require('../../src/domain/data-sources-manager')
+const gatewayModes = require('../../src/domain/gateway-modes')
 
 const CONTRACT_ID = 'CBIJBDNZNF4X35BJ4FFZWCDBSCKOP5NB4PLG4SNENRMLAPYG4P5FM6VN'
 const TICK = 1_700_000_000_000
@@ -178,7 +185,8 @@ describe('SettingsManager.setGateways', () => {
             urls: null,
             configuredUrls: [],
             challenge: CHALLENGE,
-            gatewayValidationKey: Buffer.alloc(64, 3).toString('base64')
+            gatewayValidationKey: Buffer.alloc(64, 3).toString('base64'),
+            gatewaySigningKey: Buffer.alloc(64, 3).toString('base64')
         })
     })
 
@@ -248,7 +256,48 @@ describe('SettingsManager.setGateways', () => {
         const manager = makeGatewayManager()
         manager.setGateways({urls: ['https://good.example.com'], challenge: CHALLENGE}, false)
         expect(dataSourcesManager.setGateways).toHaveBeenCalledTimes(1)
-        expect(dataSourcesManager.setGateways).toHaveBeenCalledWith(manager.gateways)
+        expect(dataSourcesManager.setGateways).toHaveBeenCalledWith(manager.gateways, ['https://good.example.com'])
+    })
+
+    test('a new gateway list reaches the modes first and the connector with the signed urls', () => {
+        const setModes = jest.spyOn(gatewayModes, 'setGateways')
+        try {
+            const manager = makeGatewayManager()
+            manager.setGateways({urls: ['http://203.0.114.1:8080'], challenge: CHALLENGE}, false)
+            expect(setModes.mock.calls).toEqual([[manager.gateways]])
+            //a gateway nobody has asked yet gets signed requests
+            expect(dataSourcesManager.setGateways.mock.calls).toEqual([[manager.gateways, ['http://203.0.114.1:8080']]])
+            expect(setModes.mock.invocationCallOrder[0]).toBeLessThan(dataSourcesManager.setGateways.mock.invocationCallOrder[0])
+        } finally {
+            setModes.mockRestore()
+        }
+    })
+
+    test('every list applied starts one settling of the modes, after the connector has the list, and does not wait for it', () => {
+        gatewayModes.probeDue.mockClear()
+        //a settling that never ends: the list is applied all the same
+        gatewayModes.probeDue.mockReturnValueOnce(new Promise(() => {}))
+        const manager = makeGatewayManager()
+        expect(manager.setGateways({urls: ['http://203.0.114.1:8080'], challenge: CHALLENGE}, false)).toBeUndefined()
+        expect(gatewayModes.probeDue).toHaveBeenCalledTimes(1)
+        //after the connector has the list
+        const [settlingStarted] = gatewayModes.probeDue.mock.invocationCallOrder
+        expect(settlingStarted).toBeGreaterThan(dataSourcesManager.setGateways.mock.invocationCallOrder[0])
+        manager.setGateways({challenge: CHALLENGE}, false)
+        expect(gatewayModes.probeDue).toHaveBeenCalledTimes(2)
+    })
+
+    test('a settling that fails is a warning: applying the list does not throw, and the failure is handled', async () => {
+        const logger = require('../../src/logger')
+        logger.warn.mockClear()
+        gatewayModes.probeDue.mockClear()
+        gatewayModes.probeDue.mockRejectedValueOnce(new Error('connector failed'))
+        const manager = makeGatewayManager()
+        expect(() => manager.setGateways({urls: ['http://203.0.114.1:8080'], challenge: CHALLENGE}, false)).not.toThrow()
+        expect(manager.gateways.urls).toEqual(['http://203.0.114.1:8080'])
+        await new Promise(resolve => setImmediate(resolve))
+        //the rejection reached the handler that writes this line, so it is not left unhandled
+        expect(logger.warn.mock.calls).toEqual([[{msg: 'Gateway modes could not be settled; the next metrics round tries again', err: 'connector failed'}]])
     })
 
     test('a missing challenge is rejected instead of hashing the string "undefined"', () => {
@@ -311,11 +360,14 @@ describe('SettingsManager.setGateways, edge cases', () => {
         }
         const open = jest.spyOn(fs, 'openSync').mockImplementation(noSpace)
         const write = jest.spyOn(fs, 'writeFileSync').mockImplementation(noSpace)
+        const setModes = jest.spyOn(gatewayModes, 'setGateways')
         try {
             expect(() => manager.setGateways({urls: ['https://good.example.com'], challenge: CHALLENGE})).toThrow('ENOSPC')
+            expect(setModes).not.toHaveBeenCalled()
         } finally {
             open.mockRestore()
             write.mockRestore()
+            setModes.mockRestore()
         }
         expect(manager.gateways.urls).toBe(null)
         expect(dataSourcesManager.setGateways).not.toHaveBeenCalled()
@@ -337,6 +389,52 @@ describe('SettingsManager.setGateways, edge cases', () => {
         const fingerprint = require('crypto').createHash('sha256').update(key).digest('hex').slice(0, 8)
         expect(logger.info).toHaveBeenCalledWith({msg: 'Gateway validation key applied', fingerprint})
         expect(JSON.stringify(logger.info.mock.calls)).not.toContain(key)
+    })
+})
+
+describe('SettingsManager gateway signing key', () => {
+    const {Keypair} = require('@stellar/stellar-sdk')
+    const {getDataHash} = require('@reflector/reflector-shared')
+    const fs = require('fs')
+
+    /**
+     * @returns {SettingsManager} a manager with a real keypair, so that different texts give different signatures
+     */
+    function makeSigningManager() {
+        const manager = new SettingsManager()
+        const keypair = Keypair.random()
+        manager.appConfig = {publicKey: keypair.publicKey(), keypair}
+        return manager
+    }
+
+    test('the gateways hold a second key, made from the same challenge with the signing label', () => {
+        const manager = makeSigningManager()
+        manager.setGateways({urls: [], challenge: 'abc'}, false)
+        const {gatewayValidationKey, gatewaySigningKey} = manager.gateways
+        const {keypair, publicKey} = manager.appConfig
+        const sign = text => Buffer.from(keypair.sign(Buffer.from(getDataHash(text, publicKey), 'hex'))).toString('base64')
+        expect(gatewayValidationKey).toBe(sign('abc'))
+        expect(gatewaySigningKey).toBe(sign('gateway-signing:abc'))
+        expect(gatewaySigningKey).not.toBe(gatewayValidationKey)
+    })
+
+    test('gateways.json carries no key', () => {
+        const manager = makeSigningManager()
+        const spies = [
+            jest.spyOn(fs, 'writeFileSync').mockImplementation(() => {}),
+            jest.spyOn(fs, 'openSync').mockImplementation(() => 1),
+            jest.spyOn(fs, 'closeSync').mockImplementation(() => {}),
+            jest.spyOn(fs, 'chmodSync').mockImplementation(() => {}),
+            jest.spyOn(fs, 'renameSync').mockImplementation(() => {}),
+            jest.spyOn(fs, 'fsyncSync').mockImplementation(() => {})
+        ]
+        try {
+            manager.setGateways({urls: ['http://203.0.114.1:8080'], challenge: 'abc'}, true)
+            const written = spies[0].mock.calls.map(call => call[1]).find(data => typeof data === 'string' && data.includes('abc'))
+            expect(JSON.parse(written)).toEqual({urls: ['http://203.0.114.1:8080'], challenge: 'abc'})
+        } finally {
+            spies.forEach(spy => spy.mockRestore())
+        }
     })
 })
 

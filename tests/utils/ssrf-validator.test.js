@@ -210,6 +210,15 @@ describe('ssrf-validator', () => {
             await expect(resolveAndValidate('http://[::ffff:127.0.0.1]/')).rejects.toMatchObject({safeMessage: 'Host resolves to a private address'})
         })
 
+        it('refuses a private address, here and at the pinned lookup, with the one reason the gateway modes read', async () => {
+            const {privateAddressMessage} = require('../../src/utils/ssrf-validator')
+            const {pinnedLookup} = require('../../src/utils/requests-helper')
+            expect(privateAddressMessage).toBe('Host resolves to a private address')
+            await expect(resolveAndValidate('http://10.0.0.1/')).rejects.toMatchObject({safeMessage: privateAddressMessage})
+            const error = await new Promise(resolve => pinnedLookup('10.0.0.1')('gw.example.com', {}, resolve))
+            expect(error.safeMessage).toBe(privateAddressMessage)
+        })
+
         it('does not put the url path, query or credentials in a rejection', async () => {
             const url = 'http://user:hunter2@[::ffff:127.0.0.1]:6379/secret-path?token=abc'
             const error = await resolveAndValidate(url).catch(e => e)

@@ -54,7 +54,7 @@ beforeEach(() => {
 describe('a tick too large for one gateway request', () => {
     test('a tick that fits is sent whole and nothing is reported', async () => {
         const notifications = Array.from({length: 50}, (_, i) => notification(i))
-        await makeRunner().__postNotificationsViaGateway([GATEWAY], 'k', notifications, ['e'], 'root')
+        await makeRunner().__postNotificationsViaGateway([GATEWAY], notifications, ['e'], 'root')
         expect(sentBody().notifications).toEqual(notifications)
         expect(logger.error).not.toHaveBeenCalled()
     })
@@ -62,7 +62,7 @@ describe('a tick too large for one gateway request', () => {
     test('sends the notifications that fit 1 MiB, in order, and says how many were left out', async () => {
         const notifications = Array.from({length: 3000}, (_, i) => notification(i))
         const events = Array.from({length: 3000}, (_, i) => `event-hash-${i}`)
-        await makeRunner().__postNotificationsViaGateway([GATEWAY], 'k', notifications, events, 'root')
+        await makeRunner().__postNotificationsViaGateway([GATEWAY], notifications, events, 'root')
         expect(makeRequest).toHaveBeenCalledTimes(1)
         const body = sentBody()
         expect(sizeOf(body)).toBeLessThanOrEqual(MIB)
@@ -88,19 +88,19 @@ describe('a tick too large for one gateway request', () => {
         const room = MIB - sizeOf({...envelope, notifications: [first, notification(1, 0)]})
         const exact = [first, notification(1, room)]
         expect(sizeOf({...envelope, notifications: exact})).toBe(MIB)
-        await makeRunner().__postNotificationsViaGateway([GATEWAY], 'k', exact, ['e'], 'root')
+        await makeRunner().__postNotificationsViaGateway([GATEWAY], exact, ['e'], 'root')
         expect(sentBody().notifications).toHaveLength(2)
         expect(logger.error).not.toHaveBeenCalled()
 
         makeRequest.mockClear()
-        await makeRunner().__postNotificationsViaGateway([GATEWAY], 'k', [first, notification(1, room + 1)], ['e'], 'root')
+        await makeRunner().__postNotificationsViaGateway([GATEWAY], [first, notification(1, room + 1)], ['e'], 'root')
         expect(sentBody().notifications).toEqual([first])
         expect(logger.error.mock.calls[0][0]).toMatchObject({notificationsCount: 2, leftOut: 1})
     })
 
     test('when not even the first notification fits, nothing is requested', async () => {
         const events = Array.from({length: 30000}, (_, i) => `event-hash-${i}-${'x'.repeat(30)}`)
-        await makeRunner().__postNotificationsViaGateway([GATEWAY], 'k', [notification(0)], events, 'root')
+        await makeRunner().__postNotificationsViaGateway([GATEWAY], [notification(0)], events, 'root')
         expect(makeRequest).not.toHaveBeenCalled()
         expect(logger.error.mock.calls[0][0]).toMatchObject({notificationsCount: 1, leftOut: 1})
     })

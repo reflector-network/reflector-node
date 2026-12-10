@@ -4,14 +4,34 @@ jest.mock('../../src/utils/requests-helper', () => ({
     ...jest.requireActual('../../src/utils/requests-helper'),
     makeRequest: jest.fn()
 }))
+jest.mock('../../src/domain/gateway-modes', () => ({probeDue: jest.fn(), getMode: jest.fn(), noteRefusal: jest.fn(), noteProof: jest.fn()}))
+//the real request, recorded: it reads the mode and the keys, and sends through makeRequest
+jest.mock('../../src/utils/gateway-request', () => {
+    const {gatewayRequest} = jest.requireActual('../../src/utils/gateway-request')
+    return {gatewayRequest: jest.fn(gatewayRequest)}
+})
 
 const fs = require('fs')
 const path = require('path')
 const logger = require('../../src/logger')
 const container = require('../../src/domain/container')
 const {makeRequest} = require('../../src/utils/requests-helper')
+const gatewayModes = require('../../src/domain/gateway-modes')
+const {gatewayRequest} = require('../../src/utils/gateway-request')
 const fetchRecords = require('../../src/domain/prices/fetch-records')
 const statisticsManager = require('../../src/domain/statistics-manager')
+
+const keys = {gatewayValidationKey: 'key-1', gatewaySigningKey: 'key-2'}
+const signedMetrics = {timeout: 5000, validateSsrf: true, gatewaySignature: {key: 'key-2', target: '/metrics'}}
+const keyMetrics = {timeout: 5000, validateSsrf: true, headers: {'x-gateway-validation': 'key-1'}}
+
+beforeEach(() => {
+    gatewayModes.probeDue.mockReset()
+    gatewayModes.probeDue.mockResolvedValue()
+    gatewayModes.getMode.mockReset()
+    gatewayModes.getMode.mockReturnValue('signed')
+    gatewayRequest.mockClear()
+})
 
 describe('StatisticsManager metrics worker', () => {
     test('the re-armed metrics timer never keeps the process alive on its own', async () => {
@@ -38,8 +58,9 @@ describe('StatisticsManager gateway metrics', () => {
     })
 
     test('no gateways configured (urls null) requests nothing and reports zero gateways', async () => {
-        container.settingsManager = {gateways: {urls: null, configuredUrls: [], challenge: 'c', gatewayValidationKey: 'k'}}
+        container.settingsManager = {gateways: {urls: null, configuredUrls: [], challenge: 'c', ...keys}}
         await statisticsManager.__metricsWorker()
+        expect(gatewayRequest).not.toHaveBeenCalled()
         expect(makeRequest).not.toHaveBeenCalled()
         expect(logger.error).not.toHaveBeenCalled()
         expect(logger.addMetrics).toHaveBeenCalledTimes(1)
@@ -51,14 +72,11 @@ describe('StatisticsManager gateway metrics', () => {
         const error = new Error('SSRF blocked: gw.example.com resolved to private IP 10.0.0.1')
         error.safeMessage = 'Host resolves to a private address'
         makeRequest.mockRejectedValue(error)
-        container.settingsManager = {gateways: {urls: ['https://gw.example.com:8443/t0ken-path'], gatewayValidationKey: 'k'}}
+        container.settingsManager = {gateways: {urls: ['https://gw.example.com:8443/t0ken-path'], challenge: 'c', ...keys}}
         await statisticsManager.__metricsWorker()
-        expect(makeRequest).toHaveBeenCalledTimes(1)
-        expect(makeRequest.mock.calls[0]).toEqual(['https://gw.example.com:8443/t0ken-path/metrics', {
-            headers: {'x-gateway-validation': 'k'},
-            timeout: 5000,
-            validateSsrf: true
-        }])
+        expect(gatewayRequest.mock.calls).toEqual([['https://gw.example.com:8443/t0ken-path', '/metrics']])
+        //signed over the path below the gateway's base url, and validated; no key travels with it
+        expect(makeRequest.mock.calls).toEqual([['https://gw.example.com:8443/t0ken-path/metrics', signedMetrics]])
         expect(logger.warn).toHaveBeenCalledWith({msg: 'Failed to send metrics data', host: 'gw.example.com:8443', err: 'Host resolves to a private address'})
         expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('t0ken-path')
         expect(logger.addMetrics.mock.calls[0][0].gatewaysCount).toBe(1)
@@ -105,6 +123,27 @@ describe('StatisticsManager gateway metrics', () => {
         expect(peak).toBe(1)
         expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 2})
     })
+
+    test('a metrics round settles the modes before it polls', async () => {
+        const urls = ['http://203.0.114.1:8080', 'http://203.0.114.2:8080']
+        let settle
+        gatewayModes.probeDue.mockImplementation(() => new Promise(resolve => {
+            settle = resolve
+        }))
+        makeRequest.mockResolvedValue({data: {}})
+        container.settingsManager = {gateways: {urls, configuredUrls: urls, challenge: 'c', ...keys}}
+
+        const round = statisticsManager.__metricsWorker()
+        for (let i = 0; i < 10; i++)
+            await new Promise(resolve => setImmediate(resolve))
+        //the round waits for the modes: nothing is requested while a gateway's mode may still change
+        expect(gatewayModes.probeDue).toHaveBeenCalledTimes(1)
+        expect(gatewayRequest).not.toHaveBeenCalled()
+
+        settle()
+        await round
+        expect(gatewayRequest.mock.calls).toEqual(urls.map(url => [url, '/metrics']))
+    })
 })
 
 describe('StatisticsManager reports data fetches and gateway numbers', () => {
@@ -130,6 +169,40 @@ describe('StatisticsManager reports data fetches and gateway numbers', () => {
         })
         await statisticsManager.__metricsWorker()
         expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 1})
+    })
+
+    test('the answering count counts gateways in both modes', async () => {
+        const [oldGateway, newGateway, downGateway] = ['http://203.0.114.1:8080', 'http://203.0.114.2:8080', 'http://203.0.114.3:8080']
+        gatewayModes.getMode.mockImplementation(url => (url === oldGateway ? 'key' : 'signed'))
+        makeRequest.mockImplementation(url => (url.startsWith(downGateway) ? Promise.reject(new Error('down')) : Promise.resolve({data: {}})))
+        const urls = [oldGateway, newGateway, downGateway]
+        container.settingsManager = settings({urls, configuredUrls: urls, challenge: 'c', ...keys})
+
+        await statisticsManager.__metricsWorker()
+
+        //key 1 in the header to the gateway in key mode, a signature to the others
+        expect(makeRequest.mock.calls).toEqual([
+            [`${oldGateway}/metrics`, keyMetrics],
+            [`${newGateway}/metrics`, signedMetrics],
+            [`${downGateway}/metrics`, signedMetrics]
+        ])
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 2})
+    })
+
+    test('a failure to settle the modes does not cost the round', async () => {
+        const urls = ['http://203.0.114.1:8080', 'http://203.0.114.2:8080']
+        gatewayModes.probeDue.mockRejectedValue(new Error('connector failed'))
+        makeRequest.mockResolvedValue({data: {}})
+        logger.warn.mockClear()
+        logger.error.mockClear()
+        container.settingsManager = settings({urls, configuredUrls: urls, challenge: 'c', ...keys})
+
+        await statisticsManager.__metricsWorker()
+
+        expect(logger.warn).toHaveBeenCalledWith({msg: 'Gateway modes could not be settled; the next metrics round tries again', err: 'connector failed'})
+        expect(logger.error).not.toHaveBeenCalled()
+        expect(gatewayRequest.mock.calls).toEqual(urls.map(url => [url, '/metrics']))
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 2, answering: 2})
     })
 
     test('a round in which every gateway request fails reports answering 0', async () => {

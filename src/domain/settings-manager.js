@@ -13,6 +13,7 @@ const runnerManager = require('./runners/runner-manager')
 const nodesManager = require('./nodes/nodes-manager')
 const container = require('./container')
 const dataSourceManager = require('./data-sources-manager')
+const gatewayModes = require('./gateway-modes')
 const statisticsManager = require('./statistics-manager')
 const {defaultDecimals} = require('./default-values')
 const {hasOwnApproval} = require('./own-approval')
@@ -92,6 +93,12 @@ function withChallengeWhenUnconfigured(gatewaysData) {
 }
 
 /**
+ * Label put in front of the gateway challenge to make the key that signs requests to gateways.
+ * @type {string}
+ */
+const gatewaySigningLabel = 'gateway-signing:'
+
+/**
  * @param {string} gatewayValidationKey - the node's gateway token
  * @returns {string} a short, non-reversible identifier of the token, safe to log
  */
@@ -126,7 +133,7 @@ class SettingsManager {
     /**
      * Always an object once init has run. `urls` is the routing set in one of three states - see setGateways;
      * `configuredUrls` is the list as pushed or read from disk, which is what is persisted and reported back
-     * @type {{urls: string[]|null, configuredUrls: string[], challenge: string, gatewayValidationKey: string}}
+     * @type {{urls: string[]|null, configuredUrls: string[], challenge: string, gatewayValidationKey: string, gatewaySigningKey: string}}
      */
     gateways
 
@@ -514,17 +521,28 @@ class SettingsManager {
      * @private
      */
     __applyGateways(urls, configuredUrls, challenge, save) {
-        const gatewayValidationKey = Buffer.from(this.appConfig.keypair.sign(
-            Buffer.from(getDataHash(challenge, this.appConfig.publicKey), 'hex')
+        const sign = text => Buffer.from(this.appConfig.keypair.sign(
+            Buffer.from(getDataHash(text, this.appConfig.publicKey), 'hex')
         )).toString('base64')
+        //the validation key is sent to gateways; the signing key never leaves the node and only signs requests
+        const gatewayValidationKey = sign(challenge)
+        const gatewaySigningKey = sign(gatewaySigningLabel + challenge)
         if (save)
             //persist what was configured, not the subset that validated: a truncated file would read back on the next
             //boot as "no gateways configured", which is the state that posts directly
             writeFileAtomic(gatewaysPath, JSON.stringify({urls: configuredUrls, challenge}, null, 2))
-        this.gateways = {urls, configuredUrls, challenge, gatewayValidationKey}
-        dataSourceManager.setGateways(this.gateways)
+        this.gateways = {urls, configuredUrls, challenge, gatewayValidationKey, gatewaySigningKey}
+        //the modes take the list first: under the same challenge a gateway that stays keeps its mode, and the connector
+        //is told which gateways of the list get signed requests
+        gatewayModes.setGateways(this.gateways)
+        dataSourceManager.setGateways(this.gateways, gatewayModes.getSignedUrls())
         if (isDebugging()) //the key itself is the token gateways accept, so only a fingerprint of it is logged
             logger.info({msg: 'Gateway validation key applied', fingerprint: getKeyFingerprint(gatewayValidationKey)})
+        //the modes are settled now, not at the next metrics round, so a node whose gateways are old ones does not lose
+        //them for a minute after every start and every change of the list; the metrics round stays the safety net. Not
+        //awaited: applying the list stays synchronous for its callers
+        gatewayModes.probeDue()
+            .catch(err => logger.warn({msg: 'Gateway modes could not be settled; the next metrics round tries again', err: err?.message}))
     }
 
     /**
@@ -683,3 +701,4 @@ class SettingsManager {
 }
 
 module.exports = SettingsManager
+module.exports.gatewaySigningLabel = gatewaySigningLabel

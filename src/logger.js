@@ -16,7 +16,7 @@ const MAX_FILES = 20
 const circularRefTag = 'circular-ref-tag'
 
 //keys whose value is a secret wherever it appears in a logged object, down to the depth a config item is logged at
-const secretKeys = ['secret', 'clusterSecret', 'apiKey', 'gatewayValidationKey']
+const secretKeys = ['secret', 'clusterSecret', 'apiKey', 'gatewayValidationKey', 'gatewaySigningKey']
 const secretPaths = secretKeys.flatMap(key => [key, `*.${key}`, `*.*.${key}`, `*.*.*.${key}`])
 
 /**

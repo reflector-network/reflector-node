@@ -27,7 +27,35 @@ function withDeadline(promise, timeout, message) {
     return Promise.race([bounded, deadline]).finally(() => clearTimeout(timeoutId))
 }
 
+/**
+ * @param {any} version - version text
+ * @returns {number[]|null} its first three numbers, or null when it does not start with three
+ */
+function versionNumbers(version) {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(typeof version === 'string' ? version : '')
+    return match ? match.slice(1).map(Number) : null
+}
+
+/**
+ * Compares the first three numbers of two versions, so `1.1.0-rc.1` counts as `1.1.0`.
+ * @param {any} version - version reported by another program
+ * @param {string} minimum - lowest acceptable version
+ * @returns {boolean} true when the version is lower than the minimum, or cannot be read
+ */
+function isVersionBelow(version, minimum) {
+    const actual = versionNumbers(version)
+    const required = versionNumbers(minimum)
+    if (!actual)
+        return true
+    for (let i = 0; i < 3; i++) {
+        if (actual[i] !== required[i])
+            return actual[i] < required[i]
+    }
+    return false
+}
+
 module.exports = {
     isDebugging,
-    withDeadline
+    withDeadline,
+    isVersionBelow
 }
