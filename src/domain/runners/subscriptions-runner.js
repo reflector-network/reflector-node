@@ -12,6 +12,7 @@ const logger = require('../../logger')
 const {getAccount} = require('../../utils')
 const {addManager, getManager, removeManager} = require('../subscriptions/subscriptions-data-manager')
 const {makeRequest, loggableHost, maxValidatedBodySize} = require('../../utils/requests-helper')
+const {validateSubscriberWebhookUrl} = require('../../utils/ssrf-validator')
 const statisticsManager = require('../statistics-manager')
 const nodesManager = require('../nodes/nodes-manager')
 const MessageTypes = require('../../ws-server/handlers/message-types')
@@ -52,6 +53,39 @@ function shuffleArray(array) {
         array[j] = temp
     }
     return array
+}
+
+//what a gateway does with a webhook that answers with a redirect, done here for a node that posts directly
+const webhookTimeout = 5000
+const maxWebhookRedirects = 2
+const repostStatuses = [301, 302, 307, 308]
+
+/**
+ * Posts one notification to a subscriber's webhook, and to where up to 2 redirects lead. The same body is posted again
+ * after a 301, 302, 307 or 308; an HTTP client would turn the first two into a GET, which delivers nothing, and a 303
+ * asks for one, so it is not followed. A target is chosen by the subscriber's host: it is held to what a subscription
+ * may name, and then resolved, checked and pinned like the first url. All of it shares the time of one post.
+ * @param {string} url - webhook url
+ * @param {any} data - notification to post
+ * @returns {Promise<any>} the answer of the last request
+ */
+async function postWebhook(url, data) {
+    const started = Date.now()
+    for (let redirects = 0; ; redirects++) {
+        try {
+            return await makeRequest(url, {
+                method: 'POST',
+                data,
+                timeout: Math.max(1, webhookTimeout - (Date.now() - started)),
+                validateSsrf: true
+            })
+        } catch (e) {
+            const location = e.response?.headers?.location
+            if (redirects === maxWebhookRedirects || !repostStatuses.includes(e.response?.status) || !location)
+                throw e
+            url = validateSubscriberWebhookUrl(new URL(location, url).href).href
+        }
+    }
 }
 
 /**
@@ -348,13 +382,7 @@ class SubscriptionsRunner extends RunnerBase {
             data.verifier = verifier
             for (let j = 0; j < urls.length; j++) {
                 try {
-                    await makeRequest(urls[j],
-                        {
-                            method: 'POST',
-                            data,
-                            timeout: 5000,
-                            validateSsrf: true
-                        })
+                    await postWebhook(urls[j], data)
                 } catch (e) {
                     //only the host: the url is the subscriber's and may carry credentials or a token, and a response
                     //body is never logged

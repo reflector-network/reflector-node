@@ -157,6 +157,10 @@ private. The list lives in `gateways.json` in the home directory and is pushed f
   or `https:`, not a private or reserved IP literal. A URL that fails is left out and logged with the subscription id.
   What a hostname resolves to is checked where the connection is made: by the node when it posts directly, by the
   gateway otherwise.
+- A webhook that answers with a redirect is followed, up to 2 times, by the gateway or, without gateways, by the node,
+  with the same rules: after a `301`, `302`, `307` or `308` the same body is posted to the new address, a `303` is not
+  followed, the target is checked like a webhook URL and the address it resolves to like any other, and all of it
+  shares the 5 s of one post.
 - To check a file against these rules: `node src/utils/check-gateways.js <home>/gateways.json` (in the image:
   `/reflector-node/app/utils/check-gateways.js`). It prints the state (`none`, `usable` or `unusable`) and each
   problem by position and host, never a whole URL. It exits 1 when the list is unusable or any entry is refused, and
