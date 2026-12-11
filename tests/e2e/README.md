@@ -18,6 +18,10 @@ per scenario to `tests/e2e/reports/`.
   builds, and takes the subscriptions contract down to v1.0.0 and back to `tests/cluster/reflector_subscriptions.wasm`.
 - B1 switches the beam's fee token, through governance, to a token it issues, pays one day of one feed with it and
   switches the token back, also when it fails.
+- A beam writes a price only for a feed someone paid for, so the beams of a new cluster land no price update at all.
+  B4 goes through every beam, one after the other: it pays one day of each feed nobody pays for now, the way B1 pays,
+  waits for the price update that follows and reads the prices as the payer. It takes two config updates per beam
+  and skips a beam whose feeds are all paid for.
 - S1 creates a subscription whose webhook is a new [webhook.site](https://webhook.site) endpoint: nodes refuse webhook
   urls on loopback and private addresses, so the endpoint must be public. The subscription is cancelled afterwards.
 - For GW1, GW2 and `gateway-checks.js`, two gateway images on this machine: `reflectornet/reflector-gateway:v1.0.7`
@@ -58,8 +62,10 @@ orchestrator hold, and skips with a reason when it cannot run (for example, no s
 current scenario before exiting.
 
 The health check between scenarios fails the run on a node that is not on the current config, an oracle that missed a
-tick, or an unexpected error line. Errors that only say a data source's RPC did not answer are listed in the report as
-environment notes instead.
+tick, a beam that went longer than the price heartbeat without a price update, or an unexpected error line. A beam is
+judged only while one of its feeds is paid for: between two heartbeats it writes a price only when it moved past the
+asset's threshold, and with no paid feed it writes nothing. Errors that only say a data source's RPC did not answer
+are listed in the report as environment notes instead.
 
 With host networking the containers share one network namespace, so only the first node's promtail can bind its port;
 log shipping from the other nodes is off during a run.

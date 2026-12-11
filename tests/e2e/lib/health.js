@@ -38,6 +38,31 @@ function describe(entry) {
     return `${entry.msg}${reason ? ` (${reason})` : ''}`
 }
 
+//what a node takes when the config sets no price heartbeat
+const defaultHeartbeat = 2 * 60 * 60000
+
+/**
+ * The contracts whose price updates are judged, each with the longest time it may go without one. A price oracle
+ * writes every tick. A beam writes only the feeds someone paid for, and of those only a price that moved past its
+ * threshold; once per price heartbeat it writes them all. A beam with no paid feed has nothing to write
+ * @param {object} config - raw cluster config
+ * @param {object} oracleStates - contract state by id; a beam's holds `expiration`, the time each feed is paid until
+ * @param {number} now - the time of the check, ms
+ * @returns {{contractId: string, contract: object, kind: string, allowance: number}[]}
+ */
+function judgedFeeds(config, oracleStates, now) {
+    const heartbeat = config.priceHeartbeat || defaultHeartbeat
+    const feeds = []
+    for (const [contractId, contract] of Object.entries(config.contracts)) {
+        const slack = 2 * contract.timeframe + 90000
+        if (contract.type === 'oracle')
+            feeds.push({contractId, contract, kind: 'oracle', allowance: slack})
+        else if (contract.type === 'oracle_beam' && (oracleStates[contractId]?.expiration || []).some(until => until > now))
+            feeds.push({contractId, contract, kind: 'beam', allowance: heartbeat + slack})
+    }
+    return feeds
+}
+
 /**
  * @param {object} input - config, hash, statistics, runningMembers, stoppedMembers, memberIndexes ({pubkey: index}),
  * oracleStates, now, errorLines, nodeStarts, clusterStarts (times every node started something new, such as the
@@ -50,7 +75,8 @@ function evaluateHealth(input) {
     const problems = []
     const notes = []
     const oracles = Object.entries(config.contracts).filter(([, c]) => c.type === 'oracle')
-    const pubnetOracles = new Set(oracles.filter(([, c]) => c.dataSource === 'pubnet').map(([id]) => id))
+    const feeds = judgedFeeds(config, oracleStates, now)
+    const pubnetOracles = new Set(feeds.filter(({contract}) => contract.dataSource === 'pubnet').map(({contractId}) => contractId))
     const starts = [...Object.values(nodeStarts), ...clusterStarts]
     //a node that just started prices from fewer minutes than its peers until it holds a full oracle timeframe of trades
     //data, so its first ticks can disagree with the majority; a start is recorded once docker returns, after the node
@@ -74,20 +100,18 @@ function evaluateHealth(input) {
         const started = nodeStarts[memberIndexes[pubkey]] || 0
         if (!stats.oracleStatistics)
             continue
-        for (const [contractId, contract] of oracles) {
-            const allowance = 2 * contract.timeframe + 90000
+        for (const {contractId, kind, allowance} of feeds) {
             if (now - started < allowance + startGraceMs)
                 continue
             const processed = stats.oracleStatistics[contractId]?.lastProcessedTimestamp || 0
             if (now - processed > allowance)
-                problems.push(`${short(pubkey)} last processed oracle ${short(contractId)} ${processed ? Math.round((now - processed) / 1000) + ' s ago' : 'never'}`)
+                problems.push(`${short(pubkey)} last processed ${kind} ${short(contractId)} ${processed ? Math.round((now - processed) / 1000) + ' s ago' : 'never'}`)
         }
     }
-    for (const [contractId, contract] of oracles) {
-        const state = oracleStates[contractId]
-        const age = state ? now - state.lastTimestamp : null
-        if (age === null || age > 2 * contract.timeframe + 90000)
-            problems.push(`oracle ${short(contractId)} last updated ${age === null ? 'never' : Math.round(age / 1000) + ' s ago'}`)
+    for (const {contractId, kind, allowance} of feeds) {
+        const updated = oracleStates[contractId]?.lastTimestamp
+        if (!updated || now - updated > allowance)
+            problems.push(`${kind} ${short(contractId)} last updated ${updated ? Math.round((now - updated) / 1000) + ' s ago' : 'never'}`)
     }
     for (const {index, entry} of errorLines) {
         const time = Date.parse(entry.time)
@@ -112,8 +136,8 @@ async function observeHealth(ctx, errorLines) {
     const env = require('./env')
     const {raw, hash} = await flow.current(ctx)
     const oracleStates = {}
-    for (const contract of Object.values(raw.contracts).filter(c => c.type === 'oracle'))
-        oracleStates[contract.contractId] = await ctx.chain.contractState(contract.contractId)
+    for (const contract of Object.values(raw.contracts).filter(c => c.type === 'oracle' || c.type === 'oracle_beam'))
+        oracleStates[contract.contractId] = await ctx.chain.oracleState(contract.contractId)
     const runningMembers = await flow.runningMembers(ctx, raw)
     const homes = env.listNodes().filter(n => raw.nodes[n.pubkey])
     return evaluateHealth({

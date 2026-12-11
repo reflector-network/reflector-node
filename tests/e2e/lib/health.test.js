@@ -22,7 +22,7 @@ function input(overrides = {}) {
 }
 
 describe('evaluateHealth', () => {
-    test('a converged cluster with fresh oracles is healthy; beams are not judged', () => {
+    test('a converged cluster with fresh oracles is healthy; a beam with no paid feed is not judged', () => {
         expect(evaluateHealth(input())).toEqual({ok: true, problems: [], notes: []})
     })
 
@@ -230,6 +230,79 @@ describe('evaluateHealth, review fixes', () => {
         }}
         expect(evaluateHealth(input({statistics, memberIndexes: {A: 0, B: 1}})).problems).toEqual(['A last processed oracle O1 900 s ago'])
         expect(evaluateHealth(input({statistics, memberIndexes: {A: 0, B: 1}, nodeStarts: {0: now - 60000}})).problems).toEqual([])
+    })
+})
+
+describe('evaluateHealth, beams', () => {
+    const day = 24 * 60 * 60000
+    const beamConfig = {priceHeartbeat: 600000, contracts: config.contracts}
+    //the second feed of the beam is paid for another day
+    const paid = lastTimestamp => ({O1: {lastTimestamp: now - 300000}, B1: {lastTimestamp, expiration: [0, now + day]}})
+
+    test('a beam with a paid feed may stay quiet for one price heartbeat, and is reported after it', () => {
+        expect(evaluateHealth(input({config: beamConfig, oracleStates: paid(now - 780000)})).problems).toEqual([])
+        expect(evaluateHealth(input({config: beamConfig, oracleStates: paid(now - 900000)})).problems).toEqual(['beam B1 last updated 900 s ago'])
+    })
+
+    test('a beam with a paid feed that never updated is reported', () => {
+        expect(evaluateHealth(input({config: beamConfig, oracleStates: paid(0)})).problems).toEqual(['beam B1 last updated never'])
+    })
+
+    test('a beam nobody paid for, or whose paid time is over, is not judged', () => {
+        const unpaid = {O1: {lastTimestamp: now - 300000}, B1: {lastTimestamp: 0, expiration: [0, 0]}}
+        const lapsed = {O1: {lastTimestamp: now - 300000}, B1: {lastTimestamp: now - 3 * day, expiration: [0, now - day]}}
+        expect(evaluateHealth(input({config: beamConfig, oracleStates: unpaid})).problems).toEqual([])
+        expect(evaluateHealth(input({config: beamConfig, oracleStates: lapsed})).problems).toEqual([])
+    })
+
+    test('without a price heartbeat in the config a paid beam is judged by the node\'s default of two hours', () => {
+        expect(evaluateHealth(input({oracleStates: paid(now - 7200000)})).problems).toEqual([])
+        expect(evaluateHealth(input({oracleStates: paid(now - 7440000)})).problems).toEqual(['beam B1 last updated 7440 s ago'])
+    })
+
+    test('a running member that stopped processing a paid beam is a problem unless it just started', () => {
+        const stats = beamProcessed => ({currentConfigHash: 'H', pendingConfigHash: null, oracleStatistics: {
+            O1: {lastProcessedTimestamp: now - 300000},
+            B1: {lastProcessedTimestamp: beamProcessed}
+        }})
+        const statistics = {nodeStatistics: {A: stats(now - 900000), B: stats(now - 60000)}}
+        const healthInput = {config: beamConfig, statistics, oracleStates: paid(now - 60000), memberIndexes: {A: 0, B: 1}}
+        expect(evaluateHealth(input(healthInput)).problems).toEqual(['A last processed beam B1 900 s ago'])
+        expect(evaluateHealth(input({...healthInput, nodeStarts: {0: now - 60000}})).problems).toEqual([])
+    })
+
+    test('missing trades data of a pubnet beam is an environment note, as it is for a pubnet oracle', () => {
+        const pubnetConfig = {priceHeartbeat: 600000, contracts: {
+            O1: {type: 'oracle', timeframe: 300000, dataSource: 'exchanges'},
+            B1: {type: 'oracle_beam', timeframe: 60000, dataSource: 'pubnet'}
+        }}
+        const entry = {level: 'error', time: new Date(now - 1000).toISOString(), msg: 'Error in worker',
+            err: {message: 'Trades data not found for contract B1 for timestamp 1'}}
+        const result = evaluateHealth(input({config: pubnetConfig, oracleStates: paid(now - 60000), errorLines: [{index: 0, entry}]}))
+        expect(result.problems).toEqual([])
+        expect(result.notes).toEqual(['node0 environment: Error in worker (Trades data not found for contract B1 for timestamp 1)'])
+    })
+})
+
+describe('checkHealth, beams', () => {
+    test('the paid feeds of a beam are read from the chain', async () => {
+        jest.resetModules()
+        const beam = {contractId: 'B1', type: 'oracle_beam', timeframe: 60000}
+        jest.doMock('./flow', () => ({
+            current: () => Promise.resolve({raw: {nodes: {A: {}}, priceHeartbeat: 600000, contracts: {B1: beam}}, hash: 'H'}),
+            runningMembers: () => Promise.resolve(['A'])
+        }))
+        jest.doMock('./env', () => ({listNodes: () => [{index: 0, pubkey: 'A'}]}))
+        const {checkHealth} = require('./health')
+        const ctx = {
+            wait: fn => Promise.resolve(fn()),
+            orch: {statistics: () => Promise.resolve({nodeStatistics: {A: {currentConfigHash: 'H', pendingConfigHash: null}}})},
+            chain: {oracleState: () => Promise.resolve({lastTimestamp: 0, expiration: [Date.now() + 3600000]})},
+            nodes: {startTimes: () => ({}), readLogLines: () => []}
+        }
+        expect((await checkHealth(ctx, {since: 0})).problems).toEqual(['beam B1 last updated never'])
+        jest.dontMock('./flow')
+        jest.dontMock('./env')
     })
 })
 
