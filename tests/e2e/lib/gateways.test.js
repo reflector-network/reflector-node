@@ -38,12 +38,143 @@ describe('gateways', () => {
     test('a gateway container runs on the test network at its own address with its key', () => {
         expect(gateways.runArgs({n: 3, image: gateways.images.new, key: 'abc'})).toEqual([
             'run', '-d', '--network', 'reflector-e2e-gw', '--ip', '203.0.114.13', '--name', 'reflector-e2e-gw-3',
-            '-e', 'GATEWAY_VALIDATION_KEY=abc', 'reflector-gateway-e2e:1.1.0'
+            '-e', 'GATEWAY_VALIDATION_KEY=abc', 'reflector-gateway-e2e:1.2.0'
         ])
         expect(gateways.gatewayUrl(3)).toBe('http://203.0.114.13:8080')
         expect(gateways.containerName(3)).toBe('reflector-e2e-gw-3')
         expect(gateways.images.old).toBe('reflectornet/reflector-gateway:v1.0.7')
         expect(gateways.network).toEqual({name: 'reflector-e2e-gw', subnet: '203.0.114.0/24'})
+        expect(gateways.images.new).toBe('reflector-gateway-e2e:1.2.0')
+    })
+
+    test('the gateway lists of a node carry the signedOnly flag, false unless asked, and nothing else', () => {
+        const file = path.join(home(2), 'gateways.json')
+        gateways.setNodeGateways(2, ['http://203.0.114.10:8080'])
+        expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({urls: ['http://203.0.114.10:8080'], challenge: 'c', signedOnly: false})
+        gateways.setNodeGateways(2, ['http://203.0.114.10:8080'], true)
+        const written = JSON.parse(fs.readFileSync(file, 'utf8'))
+        expect(written).toEqual({urls: ['http://203.0.114.10:8080'], challenge: 'c', signedOnly: true})
+        expect(Object.keys(written).sort()).toEqual(['challenge', 'signedOnly', 'urls'])
+        gateways.restoreNodeGateways(2)
+        expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({urls: [], challenge: 'c'})
+    })
+
+    describe('the two gateway sets', () => {
+        const checks = () => gateways.forSet('checks')
+
+        test('the set of the scenarios is what it was, name for name', () => {
+            const set = gateways.forSet('scenarios')
+            expect(set.network).toEqual({name: 'reflector-e2e-gw', subnet: '203.0.114.0/24'})
+            expect(set.containerName(4)).toBe('reflector-e2e-gw-4')
+            expect(set.gatewayUrl(4)).toBe('http://203.0.114.14:8080')
+        })
+
+        test('the set of the checks program has its own network, subnet, names and addresses', () => {
+            expect(checks().network).toEqual({name: 'reflector-e2e-gwcheck', subnet: '203.0.115.0/24'})
+            expect(checks().containerName(4)).toBe('reflector-e2e-gwcheck-4')
+            expect(checks().gatewayUrl(4)).toBe('http://203.0.115.14:8080')
+            expect(checks().runArgs({n: 4, image: 'img', key: 'k'})).toEqual([
+                'run', '-d', '--network', 'reflector-e2e-gwcheck', '--ip', '203.0.115.14', '--name', 'reflector-e2e-gwcheck-4',
+                '-e', 'GATEWAY_VALIDATION_KEY=k', 'img'
+            ])
+            expect(checks().images).toEqual(gateways.images)
+        })
+
+        test('the sets share no network name, subnet, container name or address', () => {
+            const a = gateways.forSet('scenarios')
+            const b = checks()
+            expect(a.network.name).not.toBe(b.network.name)
+            expect(a.network.subnet).not.toBe(b.network.subnet)
+            for (let n = 0; n < 12; n++) {
+                expect(a.containerName(n)).not.toBe(b.containerName(n))
+                expect(new URL(a.gatewayUrl(n)).host).not.toBe(new URL(b.gatewayUrl(n)).host)
+                for (let m = 0; m < 12; m++)
+                    expect(a.containerName(n)).not.toBe(b.containerName(m))
+            }
+        })
+
+        /**
+         * Docker that holds the containers and networks of both sets and records what is removed
+         * @returns {{docker: jest.SpyInstance, removed: string[]}}
+         */
+        function bothSetsPresent() {
+            const all = [0, 1, 4].flatMap(n => [gateways.forSet('scenarios').containerName(n), checks().containerName(n)])
+            const networks = [gateways.forSet('scenarios').network.name, checks().network.name]
+            const removed = []
+            const docker = jest.spyOn(require('./nodes'), 'docker').mockImplementation(args => Promise.resolve().then(() => {
+                if (args[0] === 'ps')
+                    return all.filter(name => name.includes(args[args.indexOf('--filter') + 1].replace('name=', ''))).join('\n')
+                if (args[0] === 'network' && args[1] === 'ls')
+                    return networks.filter(name => name.includes(args[args.indexOf('--filter') + 1].replace('name=', ''))).join('\n')
+                if (args[0] === 'rm')
+                    removed.push(...args.slice(2))
+                if (args[0] === 'network' && args[1] === 'rm')
+                    removed.push(args[2])
+                return ''
+            }))
+            return {docker, removed}
+        }
+
+        test('removing the checks set leaves the containers and the network of the scenarios alone', async () => {
+            const {removed} = bothSetsPresent()
+            await checks().removeAll()
+            expect(removed).toEqual([...[0, 1, 4].map(n => checks().containerName(n)), 'reflector-e2e-gwcheck'])
+        })
+
+        test('removing the set of the scenarios leaves the containers and the network of the checks alone', async () => {
+            const {removed} = bothSetsPresent()
+            await gateways.removeAll()
+            expect(removed).toEqual([...[0, 1, 4].map(n => gateways.containerName(n)), 'reflector-e2e-gw'])
+        })
+
+        test('creating the network of the checks removes and creates nothing of the scenarios', async () => {
+            const {docker} = bothSetsPresent()
+            await checks().createNetwork()
+            expect(docker).toHaveBeenCalledWith(['network', 'create', '--subnet', '203.0.115.0/24', 'reflector-e2e-gwcheck'])
+            const words = docker.mock.calls.map(call => call[0].join(' ')).join('\n')
+            expect(words).not.toContain('reflector-e2e-gw-')
+            expect(words).not.toMatch(/(^|\s)reflector-e2e-gw(\s|$)/m)
+        })
+
+        test('a gateway of the checks set is asked at its own address', async () => {
+            const docker = jest.spyOn(require('./nodes'), 'docker').mockResolvedValue('407')
+            await checks().ask(1)
+            expect(docker.mock.calls[0][0].join(' ')).toContain('203.0.115.11')
+            await checks().waitReady([1])
+            expect(docker).toHaveBeenCalledTimes(2)
+        })
+    })
+
+    describe('reading the metrics of a gateway', () => {
+        const key = 'secret-key-value'
+        const answer = (status, body) => JSON.stringify({status, body})
+
+        afterEach(() => jest.restoreAllMocks())
+
+        test('the key goes to the container as an -e value only, at the url of the set, and the answer is parsed', async () => {
+            const docker = jest.spyOn(require('./nodes'), 'docker').mockResolvedValue(answer(200, {totalCount: 0}))
+            expect(await gateways.askMetrics(0, key)).toEqual({totalCount: 0})
+            const args = docker.mock.calls[0][0]
+            const at = args.indexOf(`GATEWAY_KEY=${key}`)
+            expect(args[at - 1]).toBe('-e')
+            expect(args.filter(arg => arg.includes(key))).toEqual([`GATEWAY_KEY=${key}`])
+            expect(args.join(' ')).toContain(new URL(gateways.gatewayUrl(0)).hostname)
+            expect(args.join(' ')).toContain('/metrics')
+        })
+
+        test('a status other than 200 is an error whose text holds no key', async () => {
+            jest.spyOn(require('./nodes'), 'docker').mockResolvedValue(answer(407, {error: 'no'}))
+            const err = await gateways.askMetrics(0, key).catch(e => e)
+            expect(err.message).toContain('407')
+            expect(err.message).not.toContain(key)
+        })
+
+        test('output that cannot be parsed is an error whose text holds no key', async () => {
+            jest.spyOn(require('./nodes'), 'docker').mockResolvedValue(`not json ${key}`)
+            const err = await gateways.askMetrics(0, key).catch(e => e)
+            expect(err.message).toContain('unreadable')
+            expect(err.message).not.toContain(key)
+        })
     })
 
     test('a gateway that checks nothing is started with an empty key', () => {
@@ -52,6 +183,10 @@ describe('gateways', () => {
 
     test('the address rules of the node accept a test gateway', () => {
         expect(() => validateGatewayUrl(gateways.gatewayUrl(0))).not.toThrow()
+    })
+
+    test('the address rules of the node accept a gateway of the checks set', () => {
+        expect(() => validateGatewayUrl(gateways.forSet('checks').gatewayUrl(0))).not.toThrow()
     })
 
     test('the keys of a node follow the rule the node uses', () => {
@@ -71,12 +206,74 @@ describe('gateways', () => {
         gateways.setNodeGateways(2, ['http://203.0.114.10:8080'])
         gateways.setNodeGateways(2, ['http://203.0.114.10:8080', 'http://203.0.114.11:8080'])
         expect(JSON.parse(fs.readFileSync(file, 'utf8')))
-            .toEqual({urls: ['http://203.0.114.10:8080', 'http://203.0.114.11:8080'], challenge: 'c'})
+            .toEqual({urls: ['http://203.0.114.10:8080', 'http://203.0.114.11:8080'], challenge: 'c', signedOnly: false})
         expect(JSON.parse(fs.readFileSync(backup, 'utf8'))).toEqual({urls: [], challenge: 'c'})
         expect(gateways.restoreNodeGateways(2)).toBe(true)
         expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({urls: [], challenge: 'c'})
         expect(fs.existsSync(backup)).toBe(false)
         expect(gateways.restoreNodeGateways(2)).toBe(false)
+    })
+
+    describe('the own gateway list of a node, the one it had before any scenario', () => {
+        const file = () => path.join(home(2), 'gateways.json')
+
+        test('a list that names a gateway of the test network gives its urls, and nothing of the challenge', () => {
+            writeHome(2, {urls: ['https://gw.example.com', gateways.gatewayUrl(3)], challenge: 'made-up-challenge'})
+            const urls = gateways.ownGatewayUrls(2)
+            expect(urls).toEqual(['https://gw.example.com', 'http://203.0.114.13:8080'])
+            expect(urls.some(gateways.inNetwork)).toBe(true)
+            expect(JSON.stringify(urls)).not.toContain('made-up-challenge')
+        })
+
+        test('a list without an address of the test network', () => {
+            //the checks program's network and a host name that only starts like an address are not the test network
+            const urls = ['https://gw.example.com', gateways.forSet('checks').gatewayUrl(0), 'http://203.0.114.10.example.com:8080']
+            writeHome(2, {urls, challenge: 'c'})
+            expect(gateways.ownGatewayUrls(2)).toEqual(urls)
+            expect(gateways.ownGatewayUrls(2).some(gateways.inNetwork)).toBe(false)
+        })
+
+        test('an empty list', () => {
+            expect(gateways.ownGatewayUrls(2)).toEqual([])
+        })
+
+        test('no file at all', () => {
+            fs.unlinkSync(file())
+            expect(gateways.ownGatewayUrls(2)).toEqual([])
+            expect(gateways.ownGatewayUrls(7)).toEqual([])
+        })
+
+        test('a backup that exists is the own list, whatever gateways.json holds now', () => {
+            writeHome(2, {urls: ['https://gw.example.com'], challenge: 'c'})
+            gateways.setNodeGateways(2, [gateways.gatewayUrl(0)])
+            expect(gateways.ownGatewayUrls(2)).toEqual(['https://gw.example.com'])
+            gateways.restoreNodeGateways(2)
+            writeHome(2, {urls: [gateways.gatewayUrl(1)], challenge: 'c'})
+            gateways.setNodeGateways(2, [])
+            expect(gateways.ownGatewayUrls(2)).toEqual([gateways.gatewayUrl(1)])
+        })
+
+        test('a file that cannot be read is an error whose text holds nothing of the file', () => {
+            fs.writeFileSync(file(), '{"urls": [], "challenge": "made-up-challenge"')
+            const err = (() => {
+                try {
+                    gateways.ownGatewayUrls(2)
+                } catch (e) {
+                    return e
+                }
+            })()
+            expect(err.message).toContain('node2')
+            expect(err.message).not.toContain('made-up-challenge')
+        })
+
+        test('an address belongs to the network of its own set only', () => {
+            const checks = gateways.forSet('checks')
+            expect(gateways.inNetwork('http://203.0.114.255:8080')).toBe(true)
+            expect(gateways.inNetwork('http://203.0.115.10:8080')).toBe(false)
+            expect(checks.inNetwork('http://203.0.115.10:8080')).toBe(true)
+            expect(checks.inNetwork(gateways.gatewayUrl(0))).toBe(false)
+            expect(gateways.inNetwork('not a url')).toBe(false)
+        })
     })
 
     test('mode lines are read from the node log after a time, the newest per host last', () => {

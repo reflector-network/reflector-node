@@ -89,6 +89,8 @@ module.exports = [
             if (last.problems.length)
                 throw new Error(`The webhook received bad notifications: ${last.problems.join('; ')}`)
             ctx.log(`notified by ${last.verifiers.length} of ${members.length} nodes`)
+            //for a scenario that runs S1 and then waits for the notification of a node of its own
+            ctx.lastSubscription = {hook: hook.uuid, contractId: contract.contractId, subscriptionId: id, members}
             await cancelSubscription(ctx)
         },
         restore: cancelSubscription

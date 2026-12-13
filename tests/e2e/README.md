@@ -25,15 +25,18 @@ per scenario to `tests/e2e/reports/`.
 - S1 creates a subscription whose webhook is a new [webhook.site](https://webhook.site) endpoint: nodes refuse webhook
   urls on loopback and private addresses, so the endpoint must be public. The subscription is cancelled afterwards.
 - For GW1, GW2 and `gateway-checks.js`, two gateway images on this machine: `reflectornet/reflector-gateway:v1.0.7`
-  (`docker pull` it) and `reflector-gateway-e2e:1.1.0`, built in the `../gateway` checkout with `node build.js` and
-  `docker build -f docker/Dockerfile -t reflector-gateway-e2e:1.1.0 .` GW1 and GW2 skip when one is missing.
+  (`docker pull` it) and `reflector-gateway-e2e:1.2.0`, built in the `../gateway` checkout with `node build.js` and
+  `docker build -f docker/Dockerfile -t reflector-gateway-e2e:1.2.0 .` GW1 and GW2 skip when one is missing.
 - For the same three, a node image that tells old and new gateways apart and whose exchanges connector signs
-  requests (2.2.0 or later). An image built from a tree that pins an older connector cannot pass: GW1 and GW2
-  ask each node container and skip with that reason. GW1 and GW2 use the image the cluster runs (`E2E_IMAGE`,
+  requests (2.2.0 or later), and one that holds the batch encryption and reads the encrypted metrics answer
+  (0.14.0-rc5 or later). An image built from a tree that pins an older connector cannot pass: GW1 and GW2 ask each
+  node container and skip with that reason. GW1 and GW2 use the image the cluster runs (`E2E_IMAGE`,
   `reflector-node-dev` when it is not set); `gateway-checks.js` uses `E2E_IMAGE`, or `reflector-node-gwtest` when
   it is not set.
 - A node refuses a gateway at a private address, so the gateway containers run on a Docker network of their own,
-  `reflector-e2e-gw` (`203.0.114.0/24`), which the tests create and remove. The node containers reach it from the
+  `reflector-e2e-gw` (`203.0.114.0/24`), which the tests create and remove. `gateway-checks.js` uses a set of its
+  own, the network `reflector-e2e-gwcheck` (`203.0.115.0/24`) and containers named `reflector-e2e-gwcheck-<n>`, so
+  that it can run beside a cluster the runner is testing. The node containers reach it from the
   host network; the host itself does not. The 1.0.7 image starts its gateway ten seconds after the container, and
   the tests wait until every gateway answers.
 - A node adopts a config only when its own operator approved it, and that approval counts by the node's own key. It
@@ -54,7 +57,8 @@ per scenario to `tests/e2e/reports/`.
 | `node tests/e2e/run.js --from U4` | From U4 on |
 | `node tests/e2e/run.js --list` | The catalogue |
 | `--withdraw-open` | Withdraws a proposal left open by an interrupted run before starting |
-| `node tests/e2e/run.js GW1 GW2` | Gives the first cluster node a 1.0.7 gateway, the second a 1.1.0 gateway and the third one of each, and checks that the exchanges feed keeps landing with every node's signature, that both gateways of the third node serve it, and that a webhook goes out through both. The nodes get their own gateway lists back afterwards |
+| `node tests/e2e/run.js GW1 GW2` | Gives the first cluster node a 1.0.7 gateway, the second a 1.2.0 gateway and the third one of each, and checks that the exchanges feed keeps landing with every node's signature, that both gateways of the third node serve it, and that a webhook goes out through both. The nodes get their own gateway lists back afterwards |
+| `node tests/e2e/run.js GW3` | Gives the first cluster node two 1.2.0 gateways with `signedOnly` on, replaces one by a 1.0.7 gateway at the same address, and checks that the old gateway is served nothing by the node (no key mode, one warning, the refusal in its connection issues, nothing proxied or posted in the gateway's own numbers; a 1.0.7 gateway cannot show a request it refused, so for those only the node's log speaks), that the feed and the webhooks go through the other gateway alone, and that a 1.2.0 gateway put back at that address is used again without a restart (step 8). Skips for the reasons of GW1 and GW2 and needs the subscription scenario's setup. About 65 minutes |
 | `node tests/e2e/gateway-checks.js` | Needs no running cluster, only the first node home (for its keys), `../node-orchestrator` with its dependencies, `../admin-dashboard`, and Kraken's public API. Starts gateways of both versions and checks them with the node's own gateway code and exchanges connector in the node image, with the orchestrator's gateway check, and with the `docker run` line of the admin dashboard's script. One line per check, a report in `tests/e2e/reports/`, exit code 1 when a check fails. Ctrl-C removes its containers and network |
 
 The cluster state carries over between runs: each scenario works out its change from what the chain and the
@@ -69,3 +73,30 @@ are listed in the report as environment notes instead.
 
 With host networking the containers share one network namespace, so only the first node's promtail can bind its port;
 log shipping from the other nodes is off during a run.
+
+## After a gateway scenario that was killed
+
+A run that was killed, or stopped with a second Ctrl-C, leaves what GW1, GW2 or GW3 set up: the members on the test
+gateway lists (each node's own list is kept beside it as `gateways.e2e-backup.json`), the gateway containers and their
+network, and for GW2 and GW3 a subscription. The runner has no command for these; run the three lines below from the
+root of this repository, with the same `E2E_CLUSTER_DIR` as the run if it set one, and never while the runner runs.
+
+Put each member's own gateway list back, and restart every node whose list changed:
+
+```
+node -e "const g=require('./tests/e2e/lib/gateways'),n=require('./tests/e2e/lib/nodes');(async()=>{for(const {index} of require('./tests/e2e/lib/env').listNodes())if(g.restoreNodeGateways(index)){await n.restart(index);console.log('node'+index+': own gateway list back, restarted')}})().catch(e=>{console.error(e.message);process.exit(1)})"
+```
+
+Remove the scenarios' gateway containers (`reflector-e2e-gw-<n>`) and their network `reflector-e2e-gw`; those of
+`gateway-checks.js` are left alone:
+
+```
+node -e "require('./tests/e2e/lib/gateways').removeAll().then(()=>console.log('removed'),e=>{console.error(e.message);process.exit(1)})"
+```
+
+Cancel the subscription the scenario left, with the id from its log line `created subscription <id>` in place of
+`<id>`. It goes through the runner's orchestrator, which outlives a killed run, so cancel before `stop-orchestrator`:
+
+```
+node -e "const env=require('./tests/e2e/lib/env'),flow=require('./tests/e2e/lib/flow'),{contractOf}=require('./tests/e2e/lib/config'),{tokenIssuer}=require('./tests/e2e/lib/subscription'),{NonceStore,OrchestratorClient}=require('./tests/e2e/lib/orchestrator');const ctx={chain:require('./tests/e2e/lib/chain'),log:console.log,orch:new OrchestratorClient({baseUrl:env.settings.orchestratorUrl,nonces:new NonceStore(env.stateFile('nonces.json'))})};flow.current(ctx).then(({raw})=>{const contract=contractOf(raw,'subscriptions');ctx.subscription={contract,owner:tokenIssuer(contract.token),id:process.argv[1]};return require('./tests/e2e/scenarios/subscriptions')[0].restore(ctx)}).catch(e=>{console.error(e.message);process.exit(1)})" <id>
+```
