@@ -158,14 +158,15 @@ private. The list lives in `gateways.json` in the home directory and is pushed f
   and put back.
 - A gateway named by a hostname is checked by its name only. The node itself sends nothing to a private or reserved
   address, so it cannot ask a gateway whose name resolves to one which key the gateway holds. Without `signedOnly`
-  (see "The `signedOnly` flag" below), such a gateway gets the token: a gateway before 1.1.0 serves exchange requests
-  only, and webhooks and metrics through it are refused; a gateway from 1.1.0 on refuses the token and serves nothing.
-  With `signedOnly` on, it gets signed price requests only: a gateway from 1.1.0 on serves exchange requests only, and
-  one before 1.1.0 serves nothing. Without `signedOnly` the node writes
+  (see "The `signedOnly` flag" below), such a gateway gets the token: a gateway before 1.2.0 serves exchange requests
+  only, and webhooks and metrics through it are refused; a gateway from 1.2.0 on refuses the token and serves nothing.
+  With `signedOnly` on, it gets signed price requests only: a gateway from 1.2.0 on serves exchange requests only, and
+  one before 1.2.0 serves nothing. Without `signedOnly` the node writes
   `Gateway is at a private address: the node cannot ask it, so it gets the key and serves exchange requests only`
   (warn) once; with it on, the line described under "The `signedOnly` flag". Either way it asks the gateway again
-  once an hour. A gateway from 1.1.0 on must be reachable at a public address, because the node has to ask it which
-  key it holds. Name gateways by a public address or by a hostname you control.
+  once an hour. A gateway from 1.2.0 on must be reachable at a public address: only price requests reach a gateway
+  at a private address, so without `signedOnly` the node cannot ask it which key it holds, and with it the gateway
+  gets no webhook batches. Name gateways by a public address or by a hostname you control.
 - `signedOnly` sits in `gateways.json` next to `urls` and `challenge`. It is `true` or `false`. A file or a list
   without it means `false`; any other value makes the file unusable. The admin dashboard sets it in the signed gateway
   list when the orchestrator's check finds every gateway of the list to be a new gateway (see "Old and new gateways"
@@ -176,7 +177,7 @@ private. The list lives in `gateways.json` in the home directory and is pushed f
   or `https:`, not a private or reserved IP literal. A URL that fails is left out and logged with the subscription id.
   What a hostname resolves to is checked where the connection is made: by the node when it posts directly, by the
   gateway otherwise.
-- A webhook that answers with a redirect is followed, up to 2 times, by a gateway from 1.1.0 on or, without gateways,
+- A webhook that answers with a redirect is followed, up to 2 times, by a gateway from 1.2.0 on or, without gateways,
   by the node, with the same rules: after a `301`, `302`, `307` or `308` the same body is posted to the new address,
   a `303` is not followed, the target is checked like a webhook URL and the address it resolves to like any other, and
   all of it shares the 5 s of one post.
@@ -190,12 +191,11 @@ private. The list lives in `gateways.json` in the home directory and is pushed f
 ### Old and new gateways
 
 A gateway of version 1.2.0 or later is a new gateway. You create it with the script of the admin dashboard. It takes
-signed requests only. A gateway before 1.2.0 is an old gateway and takes no encrypted webhook batches. Signed requests
-exist from 1.1.0 on: a gateway before 1.1.0 checks a token that the node sends in the `x-gateway-validation` header,
-and a 1.1.0 gateway takes signed requests.
+signed requests only. A gateway before 1.2.0 is an old gateway: it checks a token that the node sends in the
+`x-gateway-validation` header, and takes neither signed requests nor encrypted webhook batches.
 
 - The node makes two keys from the `challenge` in `gateways.json`. The first is the token for gateways before
-  1.1.0. The second is held only by gateways from 1.1.0 on: the node signs requests with it, and the keys for webhook
+  1.2.0. The second is held only by gateways from 1.2.0 on: the node signs requests with it, and the keys for webhook
   batches and metrics answers are made from it. The node never sends the second key to anyone.
 - The node finds out by itself which gateway is which. There is no setting. It asks each gateway for its version with
   a signed request. A gateway that answers with a valid signature gets signed requests from then on. A gateway that
@@ -205,8 +205,8 @@ and a 1.1.0 gateway takes signed requests.
   gateway that you replace is found without a restart.
 - A gateway that has once given a correctly signed answer is never sent the token again, until the node restarts or
   the challenge changes. A gateway that is taken out of the list and put back is asked again.
-- The clock of the node and the clock of a gateway from 1.1.0 on must be within 120 seconds of each
-  other. If they are not, the gateway refuses the signed requests. Keep both clocks on time.
+- The clock of the node and the clock of a gateway from 1.2.0 on must be within 120 seconds of each other. If they
+  are not, the gateway refuses the signed requests. Keep both clocks on time.
 - A webhook batch still goes to two gateways. A gateway that refuses is passed over.
 - A webhook batch (`POST /notifications`) to a gateway in signed mode is encrypted with AES-256-GCM. Its key is made
   from the second key, which the node never sends. The body goes out as `application/octet-stream` and is 29 bytes
@@ -214,13 +214,10 @@ and a 1.1.0 gateway takes signed requests.
   before. A gateway that takes the token gets the batch as before.
 - The answer of a gateway from 1.2.0 on to `GET /metrics` is encrypted the same way, with a key of its own made from
   the second key, and signed over the encrypted bytes. The node checks the signature on the bytes as received and then
-  decrypts them. A 1.1.0 gateway answers with signed JSON, and a gateway that gets the token answers with JSON that is
-  not signed; the node reads both as they are. A metrics answer that is not a JSON object counts as a failed read.
-  Price requests and their answers are not encrypted: with `http` they can be read on the way, and with `https` the
-  sizes and times of every request stay visible. The time and the size of a webhook batch and of a metrics answer
-  stay visible with either scheme.
-- A gateway that takes signed requests but reports a version below 1.2.0 gets no webhook batches. The node warns that
-  it is outdated and asks it again every hour, so a gateway that you create again at the same address is found.
+  decrypts them. A gateway that gets the token answers with JSON that is not signed, and the node reads it as it is. A
+  metrics answer that is not a JSON object counts as a failed read. Price requests and their answers are not
+  encrypted: with `http` they can be read on the way, and with `https` the sizes and times of every request stay
+  visible. The time and the size of a webhook batch and of a metrics answer stay visible with either scheme.
 
 #### The `signedOnly` flag
 
@@ -239,11 +236,12 @@ dashboard shows it as a lock on its Data fetch page.
 The node writes these lines to its log:
 
 - `Gateway mode` (info) with the `host` and the `mode`: `signed` or `key`. `signed` means the gateway gets signed
-  requests: it takes them (from 1.1.0 on; a new gateway is 1.2.0 or later), or `signedOnly` sends it no other kind.
-  `key` means it gets the token. No action is needed.
+  requests: it takes them (a gateway from 1.2.0 on), or `signedOnly` sends it no other kind. `key` means it gets the
+  token. No action is needed.
 - `Gateway is outdated: create it again with the current script of the admin dashboard` (warn), with the `version` of
-  the gateway and the `required` version (1.2.0). The gateway still works for price requests, but it is an old version
-  and gets no webhook batches if it takes signed requests. Replace it as described below.
+  the gateway and the `required` version (1.2.0). The gateway works with the token, but it is an old version: its
+  answers are not signed, and its webhook batches and its metrics answer are not encrypted. Replace it as described
+  below.
 - `Gateway refuses signed requests: wrong key, clock more than 2 minutes off, or not a gateway of 1.2.0 or later. The gateway list is marked as updated, so the node sends it no key. Create the gateway again with the current script of the admin dashboard` (warn),
   with the `host` and the `reason`. It is written only with `signedOnly` on. Check that the address is the gateway's,
   that the challenge is the one the gateway was created with, and that the clocks agree. If the gateway is older than

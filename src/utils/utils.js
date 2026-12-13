@@ -37,7 +37,7 @@ function versionNumbers(version) {
 }
 
 /**
- * Compares the first three numbers of two versions, so `1.1.0-rc.1` counts as `1.1.0`.
+ * Compares the first three numbers of two versions, so `1.2.0-rc.1` counts as `1.2.0`.
  * @param {any} version - version reported by another program
  * @param {string} minimum - lowest acceptable version
  * @returns {boolean} true when the version is lower than the minimum, or cannot be read

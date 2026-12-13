@@ -426,8 +426,8 @@ describe('gateway modes', () => {
         expect(logged('warn', outdatedMessage)[3]).toEqual({msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.0.7', required: '1.2.0'})
     })
 
-    test('a gateway that signs its answer with version 1.1.0 takes no batches', async () => {
-        answer(gw8080, {signed: () => ({status: 200, data: {version: '1.1.0'}})})
+    test('a gateway that signs its answers and reports a version below 1.2.0 takes no batches', async () => {
+        answer(gw8080, {signed: () => ({status: 200, data: {version: '1.0.7'}})})
         install([gw8080])
 
         await gatewayModes.probeDue()
@@ -435,18 +435,18 @@ describe('gateway modes', () => {
         expect(gatewayModes.getMode(gw8080)).toBe('signed')
         expect(gatewayModes.takesBatches(gw8080)).toBe(false)
         expect(logged('warn', outdatedMessage)).toEqual([
-            {msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.1.0', required: '1.2.0'}
+            {msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.0.7', required: '1.2.0'}
         ])
         //the same version again adds no warning
         gatewayModes.noteRefusal(gw8080)
         await gatewayModes.probeDue()
         expect(logged('warn', outdatedMessage)).toHaveLength(1)
         //a changed version below the minimum is warned about again
-        answer(gw8080, {signed: () => ({status: 200, data: {version: '1.1.5'}})})
+        answer(gw8080, {signed: () => ({status: 200, data: {version: '1.0.99'}})})
         gatewayModes.noteRefusal(gw8080)
         await gatewayModes.probeDue()
         expect(logged('warn', outdatedMessage)).toHaveLength(2)
-        expect(logged('warn', outdatedMessage)[1].version).toBe('1.1.5')
+        expect(logged('warn', outdatedMessage)[1].version).toBe('1.0.99')
     })
 
     test('version 1.2.0 takes batches', async () => {
@@ -488,7 +488,7 @@ describe('gateway modes', () => {
     test('a gateway that takes no batches is asked again on the hour, so one created again at the same address is found', async () => {
         jest.useFakeTimers()
         try {
-            answer(gw8080, {signed: () => ({status: 200, data: {version: '1.1.0'}})})
+            answer(gw8080, {signed: () => ({status: 200, data: {version: '1.0.7'}})})
             install([gw8080])
             await gatewayModes.probeDue()
             expect(gatewayModes.takesBatches(gw8080)).toBe(false)

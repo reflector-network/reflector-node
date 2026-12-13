@@ -150,7 +150,7 @@ class DataSourcesManager extends IssuesContainer {
         const signing = {key: gatewaySigningKey, urls: signedUrls}
         const tookSigningList = exchanges.instance.setGateway(toConnectorGateways(urls), gatewayValidationKey, false, signing) === true
         if (!tookSigningList && !this.__unsignedConnectorReported) {
-            //such a connector sends key 1 to every gateway, and a gateway from 1.1.0 on refuses it
+            //such a connector sends key 1 to every gateway, and a gateway from 1.2.0 on refuses it
             this.__unsignedConnectorReported = true
             logger.error({msg: 'The exchanges connector in use cannot sign gateway requests: new gateways will refuse its price requests. Update the connector'})
         }

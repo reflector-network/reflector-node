@@ -3,7 +3,7 @@ const crypto = require('crypto')
 const path = require('path')
 
 //node-orchestrator keeps its own copy of the gateway signing helper (utils/gateway-signature.js) for its gateway
-//checks; this node signs its own gateway requests with src/utils/gateway-signature.js. A gateway from 1.1.0 on serves
+//checks; this node signs its own gateway requests with src/utils/gateway-signature.js. A gateway from 1.2.0 on serves
 //both only when they sign a request the same way and accept the same answers. Without the sibling checkout the suite
 //fails unless SKIP_CROSS_REPO=1 is set
 const {describeWithOrchestrator, orch} = require('./orchestrator-sibling')
@@ -56,7 +56,7 @@ describeWithOrchestrator('the node and orchestrator sign gateway requests and ch
     })
 
     test.each(requests)('%s %s: each accepts the answer the gateway gives to a request of the other', (method, target, body) => {
-        const answer = Buffer.from(JSON.stringify({version: '1.1.0'}))
+        const answer = Buffer.from(JSON.stringify({version: '1.2.0'}))
         for (const [signer, checker] of [[ours, theirs], [theirs, ours]]) {
             const requestSignature = signer.signRequest(key, method, target, body)['x-gateway-signature']
             const signature = answerSignature(key, requestSignature, 200, answer)

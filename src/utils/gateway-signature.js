@@ -1,6 +1,6 @@
 const crypto = require('crypto')
 
-//How a caller proves to a gateway (1.1.0 and later) that it holds the validation key without sending it, and how it
+//How a caller proves to a gateway (1.2.0 and later) that it holds the validation key without sending it, and how it
 //tells the gateway's answer from one made up or changed on the way. This is a copy of
 //reflector-exchanges-connector/src/providers/gateway-signature.js, kept the way the address rules are: a change to
 //one has to be made in the others. The protocol is described in the gateway's README.
