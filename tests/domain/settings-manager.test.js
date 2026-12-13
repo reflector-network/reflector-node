@@ -185,6 +185,7 @@ describe('SettingsManager.setGateways', () => {
             urls: null,
             configuredUrls: [],
             challenge: CHALLENGE,
+            signedOnly: false,
             gatewayValidationKey: Buffer.alloc(64, 3).toString('base64'),
             gatewaySigningKey: Buffer.alloc(64, 3).toString('base64')
         })
@@ -431,7 +432,7 @@ describe('SettingsManager gateway signing key', () => {
         try {
             manager.setGateways({urls: ['http://203.0.114.1:8080'], challenge: 'abc'}, true)
             const written = spies[0].mock.calls.map(call => call[1]).find(data => typeof data === 'string' && data.includes('abc'))
-            expect(JSON.parse(written)).toEqual({urls: ['http://203.0.114.1:8080'], challenge: 'abc'})
+            expect(JSON.parse(written)).toEqual({urls: ['http://203.0.114.1:8080'], challenge: 'abc', signedOnly: false})
         } finally {
             spies.forEach(spy => spy.mockRestore())
         }
@@ -458,6 +459,15 @@ describe('SettingsManager.statistics reports unusable gateways', () => {
     test('no gateways and usable gateways report nothing', () => {
         expect(statisticsWith(null).connectionIssues).toEqual([])
         expect(statisticsWith(['https://gw.example.com']).connectionIssues).toEqual([])
+    })
+
+    test('connectionIssues hold what the gateway modes report', () => {
+        const spy = jest.spyOn(gatewayModes, 'getIssues').mockReturnValue(['Gateway gw.example.com refuses signed requests'])
+        try {
+            expect(statisticsWith(['https://gw.example.com']).connectionIssues).toEqual(['Gateway gw.example.com refuses signed requests'])
+        } finally {
+            spy.mockRestore()
+        }
     })
 
     test('a manager that has not applied gateways yet reports nothing about them', () => {

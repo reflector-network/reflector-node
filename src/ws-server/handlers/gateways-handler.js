@@ -41,10 +41,10 @@ class GatewaysGetHandler extends BaseHandler {
         }
         validateMessage(message, getDataFn)
         const {settingsManager} = container
-        const {urls, configuredUrls, challenge} = settingsManager.gateways
+        const {urls, configuredUrls, challenge, signedOnly} = settingsManager.gateways
         //report what was pushed, not the subset that passed validation; `urls` is the routing set, and the ?? keeps
         //this working against a settingsManager stub that predates configuredUrls
-        const reply = {urls: configuredUrls ?? urls, challenge}
+        const reply = {urls: configuredUrls ?? urls, challenge, signedOnly: signedOnly === true}
         //configured but none usable: say so, so the list is not read as an ordinary one - or, after an unreadable
         //gateways.json, as a single blank entry
         if (Array.isArray(urls) && urls.length === 0)
@@ -66,7 +66,7 @@ class GatewaysPostHandler extends BaseHandler {
         }
         validateMessage(message, getDataFn)
         const {settingsManager} = container
-        const gateways = {urls: message.data.data.urls, challenge: message.data.data.challenge}
+        const gateways = {urls: message.data.data.urls, challenge: message.data.data.challenge, signedOnly: message.data.data.signedOnly}
         settingsManager.setGateways(gateways)
     }
 }

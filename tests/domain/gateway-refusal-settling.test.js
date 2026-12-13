@@ -45,7 +45,7 @@ function oldGateway(url, options) {
 function newGateway(url, options) {
     if (!options.gatewaySignature)
         return Promise.reject(plain407())
-    return Promise.resolve({status: 200, data: url.endsWith('/metrics') ? {} : {version: '1.1.0'}})
+    return Promise.resolve({status: 200, data: url.endsWith('/metrics') ? {} : {version: '1.2.0'}})
 }
 
 /**

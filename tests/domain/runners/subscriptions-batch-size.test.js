@@ -15,7 +15,7 @@ jest.mock('../../../src/domain/subscriptions/subscriptions-data-manager', () => 
 
 const logger = require('../../../src/logger')
 const container = require('../../../src/domain/container')
-const {makeRequest} = require('../../../src/utils/requests-helper')
+const {makeRequest, maxValidatedBodySize} = require('../../../src/utils/requests-helper')
 const SubscriptionsRunner = require('../../../src/domain/runners/subscriptions-runner')
 
 const CONTRACT_ID = 'CBIJBDNZNF4X35BJ4FFZWCDBSCKOP5NB4PLG4SNENRMLAPYG4P5FM6VN'
@@ -96,6 +96,17 @@ describe('a tick too large for one gateway request', () => {
         await makeRunner().__postNotificationsViaGateway([GATEWAY], [first, notification(1, room + 1)], ['e'], 'root')
         expect(sentBody().notifications).toEqual([first])
         expect(logger.error.mock.calls[0][0]).toMatchObject({notificationsCount: 2, leftOut: 1})
+    })
+
+    test('the cut is the one it always was: a tick whose JSON is exactly maxValidatedBodySize keeps every notification', async () => {
+        const envelope = {notifications: [], events: ['e'], root: 'root', verifier: VERIFIER, contract: CONTRACT_ID}
+        const first = notification(0, 1000)
+        const room = maxValidatedBodySize - sizeOf({...envelope, notifications: [first, notification(1, 0)]})
+        const exact = [first, notification(1, room)]
+        expect(sizeOf({...envelope, notifications: exact})).toBe(maxValidatedBodySize)
+        await makeRunner().__postNotificationsViaGateway([GATEWAY], exact, ['e'], 'root')
+        expect(sentBody().notifications).toEqual(exact)
+        expect(logger.error).not.toHaveBeenCalled()
     })
 
     test('when not even the first notification fits, nothing is requested', async () => {

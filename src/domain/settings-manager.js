@@ -78,18 +78,20 @@ function getLowestCountedNonce(envelope, nodes) {
 /**
  * A gateways.json whose list is empty or missing is "no gateways configured" whatever its challenge says: nothing could
  * be routed through it, so it cannot be a configuration that failed. Such a file gets a fresh challenge, as a first boot
- * does, rather than being refused and read as configured-but-none-usable. Only a non-empty list can fail.
+ * does, rather than being refused and read as configured-but-none-usable. Only a non-empty list can fail, or an empty
+ * one whose `signedOnly` is not a boolean.
  * @param {any} gatewaysData - parsed gateways.json
  * @returns {any} the data to apply
  */
 function withChallengeWhenUnconfigured(gatewaysData) {
     if (!gatewaysData || typeof gatewaysData !== 'object' || Array.isArray(gatewaysData))
         return gatewaysData //not a gateways object at all; setGateways refuses it
-    const {urls, challenge} = gatewaysData
+    const {urls, challenge, signedOnly} = gatewaysData
     const unconfigured = urls === undefined || urls === null || (Array.isArray(urls) && urls.length === 0)
     if (!unconfigured || (typeof challenge === 'string' && challenge))
         return gatewaysData
-    return {urls: [], challenge: randomUUID()}
+    //the flag stays as it is, so a value setGateways refuses is not dropped on the way
+    return signedOnly === undefined ? {urls: [], challenge: randomUUID()} : {urls: [], challenge: randomUUID(), signedOnly}
 }
 
 /**
@@ -133,7 +135,7 @@ class SettingsManager {
     /**
      * Always an object once init has run. `urls` is the routing set in one of three states - see setGateways;
      * `configuredUrls` is the list as pushed or read from disk, which is what is persisted and reported back
-     * @type {{urls: string[]|null, configuredUrls: string[], challenge: string, gatewayValidationKey: string, gatewaySigningKey: string}}
+     * @type {{urls: string[]|null, configuredUrls: string[], challenge: string, signedOnly: boolean, gatewayValidationKey: string, gatewaySigningKey: string}}
      */
     gateways
 
@@ -463,13 +465,16 @@ class SettingsManager {
      * `null` - none configured, so a direct request is the only route there is;
      * a non-empty array - the usable gateways, and every request goes through them;
      * `[]` - gateways are configured and none is usable, so there is no route and nothing is sent.
-     * @param {{urls: string[], challenge: string}} gatewaysData - gateway data from disk or from the orchestrator
+     * signedOnly is kept and reported: a missing one reads as false, anything but a boolean is refused.
+     * @param {{urls: string[], challenge: string, signedOnly: (boolean|undefined)}} gatewaysData - gateway data from disk or from the orchestrator
      * @param {boolean} [save] - persist the configured list to gateways.json
      */
     setGateways(gatewaysData, save = true) {
-        const {urls, challenge} = gatewaysData || {}
+        const {urls, challenge, signedOnly = false} = gatewaysData || {}
         if (!challenge || typeof challenge !== 'string')
             throw new Error('Gateway challenge is required')
+        if (typeof signedOnly !== 'boolean')
+            throw new Error('Gateway signedOnly must be a boolean')
         if (urls !== undefined && urls !== null && !Array.isArray(urls))
             throw new Error('Gateways must be an array')
         const configuredUrls = Array.isArray(urls) ? [...urls] : []
@@ -508,7 +513,7 @@ class SettingsManager {
                 })
             routableUrls = validUrls
         }
-        this.__applyGateways(routableUrls, configuredUrls, challenge, save)
+        this.__applyGateways(routableUrls, configuredUrls, challenge, save, signedOnly)
     }
 
     /**
@@ -518,9 +523,10 @@ class SettingsManager {
      * @param {string[]} configuredUrls - the list as pushed or read from disk
      * @param {string} challenge - gateway challenge
      * @param {boolean} save - persist the configured list to gateways.json
+     * @param {boolean} [signedOnly] - whether the list asks for signed requests only
      * @private
      */
-    __applyGateways(urls, configuredUrls, challenge, save) {
+    __applyGateways(urls, configuredUrls, challenge, save, signedOnly = false) {
         const sign = text => Buffer.from(this.appConfig.keypair.sign(
             Buffer.from(getDataHash(text, this.appConfig.publicKey), 'hex')
         )).toString('base64')
@@ -530,8 +536,8 @@ class SettingsManager {
         if (save)
             //persist what was configured, not the subset that validated: a truncated file would read back on the next
             //boot as "no gateways configured", which is the state that posts directly
-            writeFileAtomic(gatewaysPath, JSON.stringify({urls: configuredUrls, challenge}, null, 2))
-        this.gateways = {urls, configuredUrls, challenge, gatewayValidationKey, gatewaySigningKey}
+            writeFileAtomic(gatewaysPath, JSON.stringify({urls: configuredUrls, challenge, signedOnly}, null, 2))
+        this.gateways = {urls, configuredUrls, challenge, signedOnly, gatewayValidationKey, gatewaySigningKey}
         //the modes take the list first: under the same challenge a gateway that stays keeps its mode, and the connector
         //is told which gateways of the list get signed requests
         gatewayModes.setGateways(this.gateways)
@@ -669,6 +675,7 @@ class SettingsManager {
     get statistics() {
         //a copy: the data source manager's own list must not grow by one entry per statistics request
         const connectionIssues = [...(dataSourceManager.issues || [])]
+        connectionIssues.push(...gatewayModes.getIssues())
         //configured but none usable stops webhooks and exchanges fetches on this node; the orchestrator alerts the
         //operator on connection issues, so the state is reported there rather than only in the log
         if (Array.isArray(this.gateways?.urls) && this.gateways.urls.length === 0)

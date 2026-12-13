@@ -13,6 +13,7 @@ const {getAccount} = require('../../utils')
 const {addManager, getManager, removeManager} = require('../subscriptions/subscriptions-data-manager')
 const {makeRequest, loggableHost, maxValidatedBodySize} = require('../../utils/requests-helper')
 const {gatewayRequest} = require('../../utils/gateway-request')
+const gatewayModes = require('../gateway-modes')
 const {validateSubscriberWebhookUrl} = require('../../utils/ssrf-validator')
 const statisticsManager = require('../statistics-manager')
 const nodesManager = require('../nodes/nodes-manager')
@@ -345,7 +346,13 @@ class SubscriptionsRunner extends RunnerBase {
                 return
         }
 
-        const unusedGateways = shuffleArray([...gateways]) //clone the gateways array to avoid mutations, and shuffle it
+        //a gateway below the minimum version cannot read an encrypted batch
+        const capable = gateways.filter(url => gatewayModes.takesBatches(url))
+        if (capable.length === 0) {
+            logger.error({msg: 'Webhook notifications dropped: no gateway of the list takes webhook batches', contract: this.contractId, notificationsCount: notifications.length})
+            return
+        }
+        const unusedGateways = shuffleArray(capable) //a new array, shuffled
 
         //hosts only, here and below: a gateway url can carry a token in its path
         logger.debug({msg: 'Sending webhook data to gateways', hosts: unusedGateways.map(loggableHost), contract: this.contractId, notificationsCount: notifications.length})
@@ -358,6 +365,7 @@ class SubscriptionsRunner extends RunnerBase {
                 //subscriber webhook, as config-time validation only sees the url, not what its host resolves to
                 await gatewayRequest(currentGateway, '/notifications', {
                     method: 'POST',
+                    encrypted: true,
                     data: {
                         notifications,
                         events,

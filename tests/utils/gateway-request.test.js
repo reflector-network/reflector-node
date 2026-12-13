@@ -37,6 +37,31 @@ beforeEach(() => {
 })
 
 describe('gatewayRequest', () => {
+    test('with signedOnly an encrypted post in key mode is signed and encrypted and carries no key', async () => {
+        container.settingsManager.gateways.signedOnly = true
+        gatewayModes.getMode.mockReturnValue('key')
+        makeRequest.mockResolvedValue({status: 200, data: {}})
+
+        await gatewayRequest(gateway, '/notifications', {method: 'POST', data: {a: 1}, encrypted: true})
+
+        const [, options] = makeRequest.mock.calls[0]
+        expect(options.gatewaySignature).toEqual({key: 'key-2', target: '/notifications', encryptBody: true})
+        expect(options.headers).toBeUndefined()
+        expect(options.method).toBe('POST')
+    })
+
+    test('with signedOnly a gateway in key mode gets a signed request', async () => {
+        container.settingsManager.gateways.signedOnly = true
+        gatewayModes.getMode.mockReturnValue('key')
+        makeRequest.mockResolvedValue({status: 200, data: {}})
+
+        await gatewayRequest(gateway, '/metrics')
+
+        expect(makeRequest.mock.calls).toStrictEqual([
+            ['http://203.0.114.1:8080/metrics', {timeout: 5000, validateSsrf: true, gatewaySignature: {key: 'key-2', target: '/metrics'}}]
+        ])
+    })
+
     test('signed mode: the request is signed over the path and carries no key', async () => {
         gatewayModes.getMode.mockReturnValue('signed')
         const response = {status: 200, data: {requests: 5}}
@@ -72,6 +97,32 @@ describe('gatewayRequest', () => {
         await gatewayRequest(gateway, '/notifications', {method: 'POST', data})
 
         expect(makeRequest.mock.calls).toStrictEqual([
+            ['http://203.0.114.1:8080/notifications', {
+                timeout: 5000, validateSsrf: true, method: 'POST', data,
+                gatewaySignature: {key: 'key-2', target: '/notifications'}
+            }],
+            ['http://203.0.114.1:8080/notifications', {
+                timeout: 5000, validateSsrf: true, method: 'POST', data,
+                headers: {'x-gateway-validation': 'key-1'}
+            }]
+        ])
+    })
+
+    test('encrypted asks for an encrypted body in signed mode only', async () => {
+        const data = {notifications: []}
+        makeRequest.mockResolvedValue({status: 200, data: {}})
+
+        gatewayModes.getMode.mockReturnValue('signed')
+        await gatewayRequest(gateway, '/notifications', {method: 'POST', data, encrypted: true})
+        await gatewayRequest(gateway, '/notifications', {method: 'POST', data})
+        gatewayModes.getMode.mockReturnValue('key')
+        await gatewayRequest(gateway, '/notifications', {method: 'POST', data, encrypted: true})
+
+        expect(makeRequest.mock.calls).toStrictEqual([
+            ['http://203.0.114.1:8080/notifications', {
+                timeout: 5000, validateSsrf: true, method: 'POST', data,
+                gatewaySignature: {key: 'key-2', target: '/notifications', encryptBody: true}
+            }],
             ['http://203.0.114.1:8080/notifications', {
                 timeout: 5000, validateSsrf: true, method: 'POST', data,
                 gatewaySignature: {key: 'key-2', target: '/notifications'}

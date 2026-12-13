@@ -16,6 +16,7 @@ const dataSourceManager = require('./data-sources-manager')
  * @property {string} challenge - gateway challenge both keys come from
  * @property {string} gatewayValidationKey - key 1, which an old gateway takes in the header
  * @property {string} gatewaySigningKey - key 2, which signs requests and is never sent
+ * @property {boolean} [signedOnly] - the list is marked as updated: every gateway gets signed requests only, never key 1
  */
 
 /**
@@ -26,15 +27,20 @@ const dataSourceManager = require('./data-sources-manager')
  * @property {boolean} refusesBoth - a probe found both keys refused, and since then the gateway has neither given a
  * verified answer nor taken key 1; a later probe that gets no answer, or another error, leaves it set
  * @property {boolean} privateAddress - the node's own address rule refused a probe of it: the host resolves to a
- * private or reserved address, so the gateway is in key mode without having been asked; an answer from the gateway
- * clears it
+ * private or reserved address. With the flag off the gateway is in key mode without having been asked; with signedOnly
+ * it stays in signed mode and is reported. An answer from the gateway clears it
+ * @property {boolean} refusesSigned - only with signedOnly: the gateway refused a signed probe or answered it without a
+ * valid signature; a verified answer clears it
  * @property {boolean} due - the gateway is to be probed in the next round
  * @property {number} lastProbe - when its last probe started, in milliseconds
+ * @property {?string} version - the version the gateway last reported, from a verified answer to a signed probe or
+ * from the answer that took key 1; null until one was read
  */
 
-//the lowest gateway version that takes signed requests
-const minGatewayVersion = '1.1.0'
-//a gateway in key mode is asked with a signed request again after this long, so a gateway created again at the same
+//the lowest gateway version that takes encrypted webhook batches
+const minGatewayVersion = '1.2.0'
+//a gateway in key mode, one that takes no batches, and with signedOnly one that refuses signed requests or sits at a
+//private address, is asked with a signed request again after this long, so a gateway created again at the same
 //address is picked up
 const keyModeProbeInterval = 60 * 60 * 1000
 const probeTimeout = 5000
@@ -46,6 +52,10 @@ const refusesBothMessage = 'Gateway refuses both keys: wrong key, clock more tha
     'A gateway started with the old key has to be created again with the current script of the admin dashboard'
 const privateAddressWarning = 'Gateway is at a private address: the node cannot ask it, so it gets the key and serves ' +
     'exchange requests only'
+const refusesSignedMessage = 'Gateway refuses signed requests: wrong key, clock more than 2 minutes off, or not a gateway of 1.2.0 or later. ' +
+    'The gateway list is marked as updated, so the node sends it no key. Create the gateway again with the current script of the admin dashboard'
+const privateAddressSignedOnlyWarning = 'Gateway is at a private address: the node cannot ask it. The gateway list is marked as updated, ' +
+    'so it gets no key and no webhook batches'
 const settleFailedMessage = 'Gateway modes could not be settled; the next metrics round tries again'
 
 /**
@@ -53,8 +63,10 @@ const settleFailedMessage = 'Gateway modes could not be settled; the next metric
  * it refused a signed request or answered it without a valid signature, and then took the same request with key 1.
  * A gateway that has once given a correctly signed answer holds key 2 and is never sent key 1 again, until the challenge
  * changes or the node restarts; a new list under the same challenge keeps that proof for every gateway that stays in it.
- * A gateway whose host resolves to a private address cannot be asked by the node at all; it is put in key mode, so the
- * exchanges connector sends it key 1 as a node before 0.14.0 did. Key 2 only signs; it never leaves the node.
+ * A gateway whose host resolves to a private address cannot be asked by the node at all; with the flag off it is put in
+ * key mode, so the exchanges connector sends it key 1 as a node before 0.14.0 did. When the list carries signedOnly,
+ * no gateway is ever put in key mode or sent key 1: a refusal is only recorded and reported. Key 2 only signs; it never
+ * leaves the node.
  */
 class GatewayModes {
     /**
@@ -85,18 +97,31 @@ class GatewayModes {
     __probes = new Map()
 
     /**
-     * Takes a new gateway list. Under the same challenge a gateway that stays keeps its mode and its proof; under
-     * another challenge every gateway starts over. Every gateway of the list is probed in the next round.
+     * Takes a new gateway list. Under the same challenge a gateway that stays keeps its mode and its proof, except that
+     * a list with signedOnly puts every gateway in key mode back to signed mode and drops the version read through key 1;
+     * under another challenge every gateway starts over. Every gateway of the list is probed in the next round.
      * @param {Gateways} gateways - the object the settings manager installs
      */
     setGateways(gateways) {
         const sameChallenge = !!this.__gateways && this.__gateways.challenge === gateways?.challenge
         const previous = sameChallenge ? this.__states : new Map()
+        //a flag that changes makes what was warned about untrue, so the private-address warning is due again
+        const flagChanged = (this.__gateways?.signedOnly === true) !== (gateways?.signedOnly === true)
         const states = new Map()
         for (const url of urlsOf(gateways)) {
             const state = previous.get(url) ||
-                {mode: 'signed', settled: false, proved: false, refusesBoth: false, privateAddress: false, lastProbe: 0}
+                {mode: 'signed', settled: false, proved: false, refusesBoth: false, refusesSigned: false, privateAddress: false, lastProbe: 0, version: null}
             state.due = true
+            if (flagChanged)
+                state.privateAddress = false
+            if (gateways.signedOnly === true) {
+                if (state.mode === 'key') {
+                    //the version came through key 1; the gateway may be created again, so it is not known until asked
+                    state.version = null
+                    setMode(url, state, 'signed')
+                }
+            } else
+                state.refusesSigned = false
             states.set(url, state)
         }
         this.__gateways = gateways || null
@@ -110,7 +135,21 @@ class GatewayModes {
      * @returns {GatewayMode} how requests to the gateway are sent; signed for a gateway nothing is known about
      */
     getMode(url) {
+        if (this.__gateways?.signedOnly === true)
+            return 'signed'
         return this.__states.get(url)?.mode || 'signed'
+    }
+
+    /**
+     * @param {string} url - gateway url
+     * @returns {boolean} false for a gateway in signed mode whose kept version is below the minimum (an unreadable one
+     * counts as below); true otherwise, also for a gateway nothing is known about
+     */
+    takesBatches(url) {
+        const state = this.__states.get(url)
+        if (!state || state.mode !== 'signed' || state.version === null)
+            return true
+        return !isVersionBelow(state.version, minGatewayVersion)
     }
 
     /**
@@ -118,6 +157,24 @@ class GatewayModes {
      */
     getSignedUrls() {
         return urlsOf(this.__gateways).filter(url => this.getMode(url) === 'signed')
+    }
+
+    /**
+     * @returns {string[]} one text for each gateway that cannot be sent webhook batches because the list asks for signed
+     * requests only: one that refuses them, and one at a private address; empty when the list does not
+     */
+    getIssues() {
+        if (this.__gateways?.signedOnly !== true)
+            return []
+        const issues = []
+        for (const url of urlsOf(this.__gateways)) {
+            const state = this.__states.get(url)
+            if (state?.refusesSigned)
+                issues.push(`Gateway ${loggableHost(url)} refuses signed requests`)
+            else if (state?.privateAddress)
+                issues.push(`Gateway ${loggableHost(url)} is at a private address and gets no webhook batches`)
+        }
+        return issues
     }
 
     /**
@@ -155,7 +212,8 @@ class GatewayModes {
 
     /**
      * Probes, one gateway at a time, every gateway that is due: the whole list after it was set, a gateway that was
-     * noted, and a gateway in key mode an hour after its last probe. A probe that is already running for a gateway is
+     * noted, and a gateway in key mode, one that takes no batches, or with signedOnly one that refuses signed requests or
+     * sits at a private address, an hour after its last probe. A probe that is already running for a gateway is
      * waited for, not doubled. The exchanges connector is given the set of signed gateways after each probe that
      * changed it, and again at the end of the round if a hand-over failed. Before the settings manager holds a gateways
      * object the round does nothing.
@@ -225,16 +283,24 @@ class GatewayModes {
 
         let signedRefusal
         try {
-            await makeRequest(probeUrl, {
+            const answer = await makeRequest(probeUrl, {
                 timeout: probeTimeout,
                 validateSsrf: true,
                 gatewaySignature: {key: gateways.gatewaySigningKey, target: '/'}
             })
             //a proof is of key 2, which only the challenge changes: a new list under the same challenge keeps it
-            if (this.__gateways?.challenge === gateways.challenge)
+            if (this.__gateways?.challenge === gateways.challenge) {
                 this.__recordProof(url)
+                keepVersion(state, answer?.data?.version, host)
+            }
             return
         } catch (e) {
+            if (gateways.signedOnly === true) {
+                //no key 1 is ever tried: the refusal is only recorded
+                if (this.__gateways === gateways)
+                    noteSignedOnlyFailure(state, e, host)
+                return
+            }
             //a gateway that proved key 2 is never sent key 1, whatever happens now
             if (this.__gateways !== gateways || state.proved)
                 return
@@ -277,6 +343,7 @@ class GatewayModes {
         state.refusesBoth = false
         setMode(url, state, 'key')
         const version = Object(response?.data).version
+        state.version = typeof version === 'string' ? version : null
         if (isVersionBelow(version, minGatewayVersion))
             logger.warn({
                 msg: outdatedMessage,
@@ -295,7 +362,8 @@ class GatewayModes {
         const state = this.__states.get(url)
         if (!state)
             return false
-        return state.due || (state.mode === 'key' && Date.now() - state.lastProbe >= keyModeProbeInterval)
+        return state.due ||
+            ((state.mode === 'key' || !this.takesBatches(url) || state.refusesSigned || state.privateAddress) && Date.now() - state.lastProbe >= keyModeProbeInterval)
     }
 
     /**
@@ -335,8 +403,60 @@ class GatewayModes {
 function recordProof(url, state) {
     state.proved = true
     state.refusesBoth = false
+    state.refusesSigned = false
     state.privateAddress = false
     setMode(url, state, 'signed')
+}
+
+/**
+ * Keeps the version a verified signed answer reported. A string below the minimum is warned about once, and again
+ * only when it changes.
+ * @param {GatewayState} state - its state
+ * @param {any} version - the version in the answer
+ * @param {string} host - the gateway host for the log
+ */
+function keepVersion(state, version, host) {
+    if (typeof version !== 'string') {
+        state.version = null
+        return
+    }
+    const changed = state.version !== version
+    state.version = version
+    if (changed && isVersionBelow(version, minGatewayVersion))
+        logger.warn({
+            msg: outdatedMessage,
+            host,
+            version: version.slice(0, maxLoggedVersionLength),
+            required: minGatewayVersion
+        })
+}
+
+/**
+ * Records why a signed probe of a gateway of a signedOnly list failed. A refusal or an answer that could not be
+ * verified is warned about once; so is the node's own private-address refusal. No answer says nothing.
+ * @param {GatewayState} state - its state
+ * @param {any} error - the error of the probe
+ * @param {string} host - the gateway host for the log
+ */
+function noteSignedOnlyFailure(state, error, host) {
+    if (isPrivateAddressRefusal(error)) {
+        if (state.proved || state.privateAddress)
+            return
+        state.privateAddress = true
+        state.refusesSigned = false
+        logger.warn({msg: privateAddressSignedOnlyWarning, host})
+        return
+    }
+    if (error?.gatewayStatus === undefined) {
+        if (error?.response)
+            state.privateAddress = false //it answered, so the node can ask it
+        return
+    }
+    state.privateAddress = false
+    if (state.refusesSigned)
+        return
+    state.refusesSigned = true
+    logger.warn({msg: refusesSignedMessage, host, reason: error.safeMessage})
 }
 
 /**

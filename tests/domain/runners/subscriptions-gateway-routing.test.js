@@ -12,7 +12,7 @@ jest.mock('../../../src/domain/subscriptions/subscriptions-data-manager', () => 
     removeManager: jest.fn(),
     getAllSubscriptions: jest.fn(() => [])
 }))
-jest.mock('../../../src/domain/gateway-modes', () => ({getMode: jest.fn(), noteRefusal: jest.fn(), noteProof: jest.fn()}))
+jest.mock('../../../src/domain/gateway-modes', () => ({getMode: jest.fn(), noteRefusal: jest.fn(), noteProof: jest.fn(), takesBatches: jest.fn()}))
 //the real request, recorded: it reads the mode and the keys, and sends through makeRequest
 jest.mock('../../../src/utils/gateway-request', () => {
     const {gatewayRequest} = jest.requireActual('../../../src/utils/gateway-request')
@@ -55,6 +55,8 @@ beforeEach(() => {
     gatewayModes.getMode.mockReset()
     gatewayModes.getMode.mockReturnValue('signed')
     gatewayModes.noteRefusal.mockClear()
+    gatewayModes.takesBatches.mockReset()
+    gatewayModes.takesBatches.mockReturnValue(true)
     gatewayRequest.mockClear()
 })
 
@@ -118,14 +120,14 @@ describe('the gateway POST', () => {
         const notifications = [{urls: ['https://subscriber.example.com/hook'], data: {}}]
         await runner.__postNotificationsViaGateway([gateway], notifications, ['e'], 'root')
         const data = {notifications, events: ['e'], root: 'root', verifier: VERIFIER, contract: CONTRACT_ID}
-        expect(gatewayRequest.mock.calls).toEqual([[gateway, '/notifications', {method: 'POST', data}]])
+        expect(gatewayRequest.mock.calls).toEqual([[gateway, '/notifications', {method: 'POST', encrypted: true, data}]])
         //signed over the path below the gateway's base url; no key travels with it
         expect(makeRequest.mock.calls).toEqual([[`${gateway}/notifications`, {
             method: 'POST',
             data,
             timeout: 5000,
             validateSsrf: true,
-            gatewaySignature: {key: 'key-2', target: '/notifications'}
+            gatewaySignature: {key: 'key-2', target: '/notifications', encryptBody: true}
         }]])
     })
 
@@ -167,14 +169,14 @@ describe('a batch and the modes of the gateways', () => {
         await makeGatewayRunner().__postNotificationsViaGateway([oldGateway, newGateway], notifications, ['e'], 'root')
 
         expect(gatewayRequest).toHaveBeenCalledTimes(2)
-        expect(gatewayRequest).toHaveBeenCalledWith(oldGateway, '/notifications', {method: 'POST', data})
-        expect(gatewayRequest).toHaveBeenCalledWith(newGateway, '/notifications', {method: 'POST', data})
+        expect(gatewayRequest).toHaveBeenCalledWith(oldGateway, '/notifications', {method: 'POST', encrypted: true, data})
+        expect(gatewayRequest).toHaveBeenCalledWith(newGateway, '/notifications', {method: 'POST', encrypted: true, data})
         //key 1 in the header to the gateway in key mode only, a signature and no key to the other
         expect(makeRequest).toHaveBeenCalledTimes(2)
         expect(makeRequest).toHaveBeenCalledWith(`${oldGateway}/notifications`,
             {method: 'POST', data, timeout: 5000, validateSsrf: true, headers: {'x-gateway-validation': 'key-1'}})
         expect(makeRequest).toHaveBeenCalledWith(`${newGateway}/notifications`,
-            {method: 'POST', data, timeout: 5000, validateSsrf: true, gatewaySignature: {key: 'key-2', target: '/notifications'}})
+            {method: 'POST', data, timeout: 5000, validateSsrf: true, gatewaySignature: {key: 'key-2', target: '/notifications', encryptBody: true}})
         expect(sentLines()).toHaveLength(1)
         const [sent] = sentLines()
         expect({...sent, hosts: [...sent.hosts].sort()}).toEqual({
@@ -202,5 +204,44 @@ describe('a batch and the modes of the gateways', () => {
         expect(JSON.stringify(makeRequest.mock.calls)).not.toContain('key-1')
         expect(sentLines()).toHaveLength(1)
         expect(sentLines()[0].hosts).toEqual(asked.slice(1).map(loggableHost))
+    })
+
+    test('a gateway that takes no batches is never asked', async () => {
+        const old = 'http://203.0.114.1:8080'
+        const current = 'http://203.0.114.2:8080'
+        gatewayModes.takesBatches.mockImplementation(url => url !== old)
+        makeRequest.mockResolvedValue({status: 200})
+
+        await makeGatewayRunner().__postNotificationsViaGateway([old, current], notifications, ['e'], 'root')
+
+        expect(gatewayRequest.mock.calls.map(([url]) => url)).toEqual([current])
+        expect(sentLines()[0].hosts).toEqual(['203.0.114.2:8080'])
+    })
+
+    test('every batch is asked for encrypted', async () => {
+        makeRequest.mockResolvedValue({status: 200})
+
+        await makeGatewayRunner().__postNotificationsViaGateway(['http://203.0.114.1:8080', 'http://203.0.114.2:8080'], notifications, ['e'], 'root')
+
+        expect(gatewayRequest).toHaveBeenCalledTimes(2)
+        for (const [, path, options] of gatewayRequest.mock.calls) {
+            expect(path).toBe('/notifications')
+            expect(options.encrypted).toBe(true)
+        }
+    })
+
+    test('when no gateway takes batches nothing is sent and one error is logged', async () => {
+        gatewayModes.takesBatches.mockReturnValue(false)
+
+        await makeGatewayRunner().__postNotificationsViaGateway(['http://203.0.114.1:8080', 'http://203.0.114.2:8080'], notifications, ['e'], 'root')
+
+        expect(gatewayRequest).not.toHaveBeenCalled()
+        expect(makeRequest).not.toHaveBeenCalled()
+        expect(logger.error).toHaveBeenCalledTimes(1)
+        expect(logger.error).toHaveBeenCalledWith({
+            msg: 'Webhook notifications dropped: no gateway of the list takes webhook batches',
+            contract: CONTRACT_ID,
+            notificationsCount: 1
+        })
     })
 })

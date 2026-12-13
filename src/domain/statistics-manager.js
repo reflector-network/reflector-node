@@ -124,7 +124,7 @@ class StatisticsManager {
     /**
      * How many gateways the node has configured and how many answered the last metrics request; null until a metrics
      * round has found the settings
-     * @type {{configured: number, answering: number}|null}
+     * @type {{configured: number, answering: number, signedOnly: boolean}|null}
      * @private
      */
     __gateways = null
@@ -153,6 +153,12 @@ class StatisticsManager {
                 try {
                     //signed, or with key 1 in the header, by the gateway's mode
                     const response = await gatewayRequest(currentGateway, '/metrics')
+                    //a string is what a changed content type gives: it is no metrics answer
+                    if (response.data === null || typeof response.data !== 'object') {
+                        const error = new Error('Gateway metrics answer is not a JSON object')
+                        error.safeMessage = error.message
+                        throw error
+                    }
                     metrics[i] = response.data
                     answering++
                 } catch (e) {
@@ -162,7 +168,11 @@ class StatisticsManager {
                 }
             }
             if (gateways)
-                this.__gateways = {configured: (gateways.configuredUrls || gatewayUrls).length, answering}
+                this.__gateways = {
+                    configured: (gateways.configuredUrls || gatewayUrls).length,
+                    answering,
+                    signedOnly: gateways.signedOnly === true
+                }
             const gatewaysMetrics = {
                 gatewaysCount: gatewayUrls.length,
                 from: this.__lastGatewayMetricsDate,

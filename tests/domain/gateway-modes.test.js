@@ -31,7 +31,7 @@ const noAnswer = () => Object.assign(new Error('timeout'), {safeMessage: 'Reques
 const signedError = status => Object.assign(new Error(String(status)), {response: {status}})
 //what the node's own address rule throws before anything is sent (ssrf-validator.js)
 const privateRefusal = () => Object.assign(new Error('SSRF blocked: gw.example.com resolved to private IP 10.0.0.7'), {safeMessage: 'Host resolves to a private address'})
-const verified = () => ({status: 200, data: {version: '1.1.0'}})
+const verified = () => ({status: 200, data: {version: '1.2.0'}})
 const keyAccepted = (version = '1.0.7') => () => ({status: 200, data: {version}})
 
 const modeMessage = 'Gateway mode'
@@ -76,10 +76,11 @@ let challengeCount = 0
  * Installs a gateway list the way the settings manager does
  * @param {string[]|null} urls - usable gateway urls
  * @param {string} [challenge] - gateway challenge; a new one by default, which forgets every mode
+ * @param {boolean} [signedOnly] - whether the list asks for signed requests only
  * @returns {object} the installed gateways object
  */
-function install(urls, challenge = `challenge-${++challengeCount}`) {
-    const gateways = {urls, configuredUrls: urls || [], challenge, gatewayValidationKey: 'key-1', gatewaySigningKey: 'key-2'}
+function install(urls, challenge = `challenge-${++challengeCount}`, signedOnly = false) {
+    const gateways = {urls, configuredUrls: urls || [], challenge, signedOnly, gatewayValidationKey: 'key-1', gatewaySigningKey: 'key-2'}
     container.settingsManager = {gateways}
     gatewayModes.setGateways(gateways)
     return gateways
@@ -405,7 +406,7 @@ describe('gateway modes', () => {
 
     test('an old gateway is warned about with its version', async () => {
         answer(gw8080, {signed: () => refusal(200), key: keyAccepted('1.0.7')})
-        answer(gw8081, {signed: () => refusal(200), key: keyAccepted('1.1.0')})
+        answer(gw8081, {signed: () => refusal(200), key: keyAccepted('1.2.0')})
         answer(gw9090, {signed: () => refusal(200), key: keyAccepted(17)})
         answer(gw3, {signed: () => refusal(200), key: keyAccepted('x'.repeat(40))})
         install([gw8080, gw8081, gw9090, gw3])
@@ -413,16 +414,101 @@ describe('gateway modes', () => {
         await gatewayModes.probeDue()
 
         expect(logged('warn', outdatedMessage)).toEqual([
-            {msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.0.7', required: '1.1.0'},
-            {msg: outdatedMessage, host: '203.0.114.2:9090', version: 'unknown', required: '1.1.0'},
-            {msg: outdatedMessage, host: '203.0.114.3:8080', version: 'x'.repeat(32), required: '1.1.0'}
+            {msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.0.7', required: '1.2.0'},
+            {msg: outdatedMessage, host: '203.0.114.2:9090', version: 'unknown', required: '1.2.0'},
+            {msg: outdatedMessage, host: '203.0.114.3:8080', version: 'x'.repeat(32), required: '1.2.0'}
         ])
 
         //each probe that ends in key mode with an old version warns again
         gatewayModes.noteRefusal(gw8080)
         await gatewayModes.probeDue()
         expect(logged('warn', outdatedMessage)).toHaveLength(4)
-        expect(logged('warn', outdatedMessage)[3]).toEqual({msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.0.7', required: '1.1.0'})
+        expect(logged('warn', outdatedMessage)[3]).toEqual({msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.0.7', required: '1.2.0'})
+    })
+
+    test('a gateway that signs its answer with version 1.1.0 takes no batches', async () => {
+        answer(gw8080, {signed: () => ({status: 200, data: {version: '1.1.0'}})})
+        install([gw8080])
+
+        await gatewayModes.probeDue()
+
+        expect(gatewayModes.getMode(gw8080)).toBe('signed')
+        expect(gatewayModes.takesBatches(gw8080)).toBe(false)
+        expect(logged('warn', outdatedMessage)).toEqual([
+            {msg: outdatedMessage, host: '203.0.114.1:8080', version: '1.1.0', required: '1.2.0'}
+        ])
+        //the same version again adds no warning
+        gatewayModes.noteRefusal(gw8080)
+        await gatewayModes.probeDue()
+        expect(logged('warn', outdatedMessage)).toHaveLength(1)
+        //a changed version below the minimum is warned about again
+        answer(gw8080, {signed: () => ({status: 200, data: {version: '1.1.5'}})})
+        gatewayModes.noteRefusal(gw8080)
+        await gatewayModes.probeDue()
+        expect(logged('warn', outdatedMessage)).toHaveLength(2)
+        expect(logged('warn', outdatedMessage)[1].version).toBe('1.1.5')
+    })
+
+    test('version 1.2.0 takes batches', async () => {
+        answer(gw8080, {signed: verified})
+        install([gw8080])
+
+        await gatewayModes.probeDue()
+
+        expect(gatewayModes.takesBatches(gw8080)).toBe(true)
+        expect(logged('warn', outdatedMessage)).toEqual([])
+    })
+
+    test('a signed answer with no version takes batches, and one with version abc does not', async () => {
+        answer(gw8080, {signed: () => ({status: 200, data: {}})})
+        answer(gw8081, {signed: () => ({status: 200, data: {version: 'abc'}})})
+        install([gw8080, gw8081])
+
+        await gatewayModes.probeDue()
+
+        expect(gatewayModes.takesBatches(gw8080)).toBe(true)
+        expect(gatewayModes.takesBatches(gw8081)).toBe(false)
+        expect(logged('warn', outdatedMessage)).toHaveLength(1)
+        expect(logged('warn', outdatedMessage)[0]).toMatchObject({host: '203.0.114.1:8081', version: 'abc'})
+        //price requests go on
+        expect(gatewayModes.getSignedUrls()).toContain(gw8081)
+    })
+
+    test('a gateway in key mode takes batches, and so does a url nothing is known about', async () => {
+        answer(gw8080, {signed: () => refusal(407), key: keyAccepted('1.0.7')})
+        install([gw8080])
+
+        await gatewayModes.probeDue()
+
+        expect(gatewayModes.getMode(gw8080)).toBe('key')
+        expect(gatewayModes.takesBatches(gw8080)).toBe(true)
+        expect(gatewayModes.takesBatches('http://203.0.114.9:1')).toBe(true)
+    })
+
+    test('a gateway that takes no batches is asked again on the hour, so one created again at the same address is found', async () => {
+        jest.useFakeTimers()
+        try {
+            answer(gw8080, {signed: () => ({status: 200, data: {version: '1.1.0'}})})
+            install([gw8080])
+            await gatewayModes.probeDue()
+            expect(gatewayModes.takesBatches(gw8080)).toBe(false)
+            expect(callsTo(gw8080)).toStrictEqual([signedProbe(gw8080)])
+
+            //before the hour nothing is sent to it
+            jest.advanceTimersByTime(59 * 60 * 1000)
+            await gatewayModes.probeDue()
+            expect(callsTo(gw8080)).toStrictEqual([signedProbe(gw8080)])
+            expect(gatewayModes.takesBatches(gw8080)).toBe(false)
+
+            //created again with the current script
+            answer(gw8080, {signed: verified})
+            jest.advanceTimersByTime(2 * 60 * 1000)
+            await gatewayModes.probeDue()
+            expect(callsTo(gw8080)).toStrictEqual([signedProbe(gw8080), signedProbe(gw8080)])
+            expect(gatewayModes.takesBatches(gw8080)).toBe(true)
+        } finally {
+            jest.useRealTimers()
+        }
     })
 
     test('the connector is told when the signed set changes, and only then', async () => {
@@ -560,7 +646,7 @@ describe('a gateway the node may not ask for its address', () => {
             await gatewayModes.probeDue()
             expect(callsTo(gwNamed).slice(2)).toStrictEqual([signedProbe(gwNamed), keyProbe(gwNamed)])
             expect(gatewayModes.getMode(gwNamed)).toBe('key')
-            expect(logged('warn', outdatedMessage)).toEqual([{msg: outdatedMessage, host: 'gw.example.com:8080', version: '1.0.7', required: '1.1.0'}])
+            expect(logged('warn', outdatedMessage)).toEqual([{msg: outdatedMessage, host: 'gw.example.com:8080', version: '1.0.7', required: '1.2.0'}])
 
             //back at a private address, it is warned about once more
             answer(gwNamed, {signed: privateRefusal})
@@ -790,5 +876,169 @@ describe('the connector learns the signed set as soon as it changes', () => {
         //the next round tells it
         await gatewayModes.probeDue()
         expect(dataSourceManager.setGateways.mock.calls.slice(-1)).toEqual([[gateways, [gw8080]]])
+    })
+})
+
+describe('a gateway list with signedOnly', () => {
+    const refusesSignedMessage = 'Gateway refuses signed requests: wrong key, clock more than 2 minutes off, or not a gateway of 1.2.0 or later. The gateway list is marked as updated, so the node sends it no key. Create the gateway again with the current script of the admin dashboard'
+    const privateAddressSignedOnlyWarning = 'Gateway is at a private address: the node cannot ask it. The gateway list is marked as updated, so it gets no key and no webhook batches'
+    const sentKey = () => makeRequest.mock.calls.filter(([, options]) => options.headers?.['x-gateway-validation'] !== undefined)
+
+    test('a refused signed probe is not followed by key 1', async () => {
+        answer(gw8080, {signed: () => refusal(407), key: keyAccepted()})
+        const challenge = 'signed-only-refused'
+        install([gw8080], challenge, true)
+
+        await gatewayModes.probeDue()
+        install([gw8080], challenge, true)
+        await gatewayModes.probeDue()
+
+        expect(makeRequest.mock.calls).toStrictEqual([signedProbe(gw8080), signedProbe(gw8080)])
+        expect(sentKey()).toEqual([])
+        expect(gatewayModes.getMode(gw8080)).toBe('signed')
+        expect(logged('warn', refusesSignedMessage)).toHaveLength(1)
+        expect(gatewayModes.getIssues()).toEqual(['Gateway 203.0.114.1:8080 refuses signed requests'])
+    })
+
+    test('a verified answer clears the refusal', async () => {
+        answer(gw8080, {signed: () => refusal(407)})
+        const challenge = 'signed-only-cleared'
+        install([gw8080], challenge, true)
+        await gatewayModes.probeDue()
+        expect(gatewayModes.getIssues()).toHaveLength(1)
+
+        answer(gw8080, {signed: verified})
+        install([gw8080], challenge, true)
+        await gatewayModes.probeDue()
+
+        expect(gatewayModes.getIssues()).toEqual([])
+        //refused again, it is reported again
+        answer(gw8080, {signed: () => refusal(407)})
+        gatewayModes.noteRefusal(gw8080)
+        await flush()
+        expect(logged('warn', refusesSignedMessage)).toHaveLength(2)
+    })
+
+    test('a state in key mode is signed again when a list with signedOnly arrives', async () => {
+        answer(gw8080, {signed: () => refusal(407), key: keyAccepted()})
+        const challenge = 'signed-only-switch'
+        install([gw8080], challenge, false)
+        await gatewayModes.probeDue()
+        expect(gatewayModes.getMode(gw8080)).toBe('key')
+        expect(gatewayModes.getSignedUrls()).toEqual([])
+
+        install([gw8080], challenge, true)
+
+        expect(gatewayModes.getMode(gw8080)).toBe('signed')
+        expect(gatewayModes.getSignedUrls()).toEqual([gw8080])
+        //the version read through key 1 is dropped with the key mode
+        expect(gatewayModes.takesBatches(gw8080)).toBe(true)
+
+        //a refused signed probe is sent and recorded, sends no key 1 and leaves the gateway taking batches
+        makeRequest.mockClear()
+        await gatewayModes.probeDue()
+        expect(makeRequest.mock.calls).toEqual([signedProbe(gw8080)])
+        expect(sentKey()).toEqual([])
+        expect(gatewayModes.getIssues()).toEqual(['Gateway 203.0.114.1:8080 refuses signed requests'])
+        expect(gatewayModes.takesBatches(gw8080)).toBe(true)
+
+        //the gateway created again answers a signed request: the issue is gone
+        answer(gw8080, {signed: verified})
+        gatewayModes.noteProof(gw8080)
+        expect(gatewayModes.getIssues()).toEqual([])
+        expect(gatewayModes.takesBatches(gw8080)).toBe(true)
+    })
+
+    test('the forced switch to signed mode is logged', async () => {
+        answer(gw8080, {signed: () => refusal(407), key: keyAccepted()})
+        const challenge = 'signed-only-switch-log'
+        install([gw8080], challenge, false)
+        await gatewayModes.probeDue()
+        logger.info.mockClear()
+
+        install([gw8080], challenge, true)
+
+        expect(logged('info', modeMessage)).toEqual([{msg: modeMessage, host: '203.0.114.1:8080', mode: 'signed'}])
+    })
+
+    test('getSignedUrls returns every url', async () => {
+        answer(gw8080, {signed: () => refusal(407), key: keyAccepted()})
+        answer(gw8081, {signed: verified})
+        answer(gwNamed, {signed: privateRefusal})
+        install([gw8080, gw8081, gwNamed], 'signed-only-all', true)
+
+        await gatewayModes.probeDue()
+
+        expect(gatewayModes.getSignedUrls()).toEqual([gw8080, gw8081, gwNamed])
+    })
+
+    test('a private address stays in signed mode and is reported', async () => {
+        answer(gwNamed, {signed: privateRefusal, key: keyAccepted()})
+        const challenge = 'signed-only-private'
+        install([gwNamed], challenge, true)
+
+        await gatewayModes.probeDue()
+        install([gwNamed], challenge, true)
+        await gatewayModes.probeDue()
+
+        expect(gatewayModes.getMode(gwNamed)).toBe('signed')
+        expect(sentKey()).toEqual([])
+        expect(logged('warn', privateAddressSignedOnlyWarning)).toEqual([{msg: privateAddressSignedOnlyWarning, host: 'gw.example.com:8080'}])
+        expect(gatewayModes.getIssues()).toEqual(['Gateway gw.example.com:8080 is at a private address and gets no webhook batches'])
+    })
+
+    test('a gateway that does not answer gets no key 1', async () => {
+        answer(gw8080, {key: keyAccepted()})
+        const challenge = 'signed-only-silent'
+        install([gw8080], challenge, true)
+
+        await gatewayModes.probeDue()
+        install([gw8080], challenge, true)
+        await gatewayModes.probeDue()
+
+        expect(sentKey()).toEqual([])
+        expect(callsTo(gw8080)).toStrictEqual([signedProbe(gw8080), signedProbe(gw8080)])
+    })
+
+    test('with the flag off getIssues is empty and the probe flow is as before', async () => {
+        answer(gw8080, {signed: () => refusal(407), key: keyAccepted()})
+        answer(gwNamed, {signed: privateRefusal})
+        install([gw8080, gwNamed], 'signed-only-off', false)
+
+        await gatewayModes.probeDue()
+
+        expect(callsTo(gw8080)).toStrictEqual([signedProbe(gw8080), keyProbe(gw8080)])
+        expect(gatewayModes.getMode(gw8080)).toBe('key')
+        expect(gatewayModes.getMode(gwNamed)).toBe('key')
+        expect(gatewayModes.getSignedUrls()).toEqual([])
+        expect(gatewayModes.getIssues()).toEqual([])
+        expect(logged('warn', refusesSignedMessage)).toEqual([])
+    })
+
+    test('the flag turned on for the same list warns once that the private address gets no key', async () => {
+        answer(gwNamed, {signed: privateRefusal})
+        install([gwNamed], 'signed-only-flag-on', false)
+        await gatewayModes.probeDue()
+        expect(logged('warn', privateAddressMessage)).toHaveLength(1)
+
+        install([gwNamed], 'signed-only-flag-on', true)
+        await gatewayModes.probeDue()
+
+        expect(logged('warn', privateAddressSignedOnlyWarning)).toEqual([{msg: privateAddressSignedOnlyWarning, host: 'gw.example.com:8080'}])
+        expect(gatewayModes.getMode(gwNamed)).toBe('signed')
+        expect(sentKey()).toEqual([])
+    })
+
+    test('the flag turned off for the same list warns once that the private address gets the key', async () => {
+        answer(gwNamed, {signed: privateRefusal})
+        install([gwNamed], 'signed-only-flag-off', true)
+        await gatewayModes.probeDue()
+        expect(logged('warn', privateAddressSignedOnlyWarning)).toHaveLength(1)
+
+        install([gwNamed], 'signed-only-flag-off', false)
+        await gatewayModes.probeDue()
+
+        expect(logged('warn', privateAddressMessage)).toEqual([{msg: privateAddressMessage, host: 'gw.example.com:8080'}])
+        expect(gatewayModes.getMode(gwNamed)).toBe('key')
     })
 })

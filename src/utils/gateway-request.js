@@ -14,6 +14,8 @@ const gatewayRequestTimeout = 5000
  * @param {Object} [options] - request options
  * @param {string} [options.method] - request method, GET when left out
  * @param {any} [options.data] - request body
+ * @param {boolean} [options.encrypted] - send the body encrypted; only a signed request can, a request with key 1 is
+ * sent as it is
  * @returns {Promise<any>} the response
  * @throws {Error} with a safeMessage, when there is no gateways object
  */
@@ -25,16 +27,19 @@ async function gatewayRequest(gatewayUrl, path, options = {}) {
         throw error
     }
     const {gatewayValidationKey, gatewaySigningKey} = gateways
-    const signed = gatewayModes.getMode(gatewayUrl) === 'signed'
+    //a list marked signedOnly is never sent key 1, whatever mode the gateway is in
+    const signed = gateways.signedOnly === true || gatewayModes.getMode(gatewayUrl) === 'signed'
     const request = {timeout: gatewayRequestTimeout, validateSsrf: true}
     if (options.method !== undefined)
         request.method = options.method
     if (options.data !== undefined)
         request.data = options.data
     //one or the other, never both: makeRequest keeps the caller's headers when it signs
-    if (signed)
+    if (signed) {
         request.gatewaySignature = {key: gatewaySigningKey, target: path}
-    else
+        if (options.encrypted)
+            request.gatewaySignature.encryptBody = true
+    } else
         request.headers = {'x-gateway-validation': gatewayValidationKey}
 
     let response

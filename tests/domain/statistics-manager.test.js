@@ -83,6 +83,33 @@ describe('StatisticsManager gateway metrics', () => {
         expect(logger.addMetrics.mock.calls[0][0].metrics).toEqual(['n/a'])
     })
 
+    test('a failed metrics read is logged by its safe message and the host only, and written as n/a', async () => {
+        const error = new Error('Unsupported state or unable to authenticate data')
+        error.safeMessage = 'Gateway metrics answer could not be decrypted'
+        makeRequest.mockRejectedValue(error)
+        container.settingsManager = {gateways: {urls: ['https://gw.example.com:8443/t0ken-path'], challenge: 'c', ...keys}}
+        await statisticsManager.__metricsWorker()
+        expect(logger.warn).toHaveBeenCalledWith({msg: 'Failed to send metrics data', host: 'gw.example.com:8443', err: 'Gateway metrics answer could not be decrypted'})
+        expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('t0ken-path')
+        expect(logger.addMetrics.mock.calls[0][0].metrics).toEqual(['n/a'])
+    })
+
+    test('a metrics answer that is not a JSON object is a failed read: n/a, the host and the safe message only, not answering', async () => {
+        const urls = ['https://gw1.example.com/t0ken-path', 'https://gw2.example.com', 'https://gw3.example.com']
+        //a string is what a changed content type gives
+        const answers = {[urls[0]]: '{"totalCount":1}', [urls[1]]: null, [urls[2]]: {totalCount: 3}}
+        makeRequest.mockImplementation(url => Promise.resolve({data: answers[url.slice(0, -'/metrics'.length)]}))
+        container.settingsManager = {statistics: {connectionIssues: []}, gateways: {urls, configuredUrls: urls, challenge: 'c', ...keys}}
+        await statisticsManager.__metricsWorker()
+        const notAnObject = 'Gateway metrics answer is not a JSON object'
+        expect(logger.warn.mock.calls).toEqual([
+            [{msg: 'Failed to send metrics data', host: 'gw1.example.com', err: notAnObject}],
+            [{msg: 'Failed to send metrics data', host: 'gw2.example.com', err: notAnObject}]
+        ])
+        expect(logger.addMetrics.mock.calls[0][0].metrics).toEqual(['n/a', 'n/a', {totalCount: 3}])
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 1, signedOnly: false})
+    })
+
     test('gateways are polled one at a time, so the two host lookups the node allows are enough for any number', async () => {
         //asked all at once, the third and later gateways named by a host were refused by the node's own lookup cap
         const urls = [1, 2, 3, 4].map(n => `https://gw${n}.example.com`)
@@ -121,7 +148,7 @@ describe('StatisticsManager gateway metrics', () => {
         container.settingsManager = {statistics: {connectionIssues: []}, gateways: {urls, configuredUrls: urls, gatewayValidationKey: 'k'}}
         await statisticsManager.__metricsWorker()
         expect(peak).toBe(1)
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 2})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 2, signedOnly: false})
     })
 
     test('a metrics round settles the modes before it polls', async () => {
@@ -168,7 +195,14 @@ describe('StatisticsManager reports data fetches and gateway numbers', () => {
             gatewayValidationKey: 'k'
         })
         await statisticsManager.__metricsWorker()
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 1})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 1, signedOnly: false})
+    })
+
+    test('the signedOnly flag of the gateway list is reported with the numbers', async () => {
+        makeRequest.mockResolvedValue({data: {}})
+        container.settingsManager = settings({urls: ['https://gw1.example.com'], configuredUrls: ['https://gw1.example.com'], signedOnly: true, gatewayValidationKey: 'k'})
+        await statisticsManager.__metricsWorker()
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 1, answering: 1, signedOnly: true})
     })
 
     test('the answering count counts gateways in both modes', async () => {
@@ -186,7 +220,7 @@ describe('StatisticsManager reports data fetches and gateway numbers', () => {
             [`${newGateway}/metrics`, signedMetrics],
             [`${downGateway}/metrics`, signedMetrics]
         ])
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 2})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 2, signedOnly: false})
     })
 
     test('a failure to settle the modes does not cost the round', async () => {
@@ -202,7 +236,7 @@ describe('StatisticsManager reports data fetches and gateway numbers', () => {
         expect(logger.warn).toHaveBeenCalledWith({msg: 'Gateway modes could not be settled; the next metrics round tries again', err: 'connector failed'})
         expect(logger.error).not.toHaveBeenCalled()
         expect(gatewayRequest.mock.calls).toEqual(urls.map(url => [url, '/metrics']))
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 2, answering: 2})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 2, answering: 2, signedOnly: false})
     })
 
     test('a round in which every gateway request fails reports answering 0', async () => {
@@ -214,7 +248,7 @@ describe('StatisticsManager reports data fetches and gateway numbers', () => {
         })
         await statisticsManager.__metricsWorker()
         expect(makeRequest).toHaveBeenCalledTimes(2)
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 2, answering: 0})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 2, answering: 0, signedOnly: false})
     })
 
     test('a round without settings leaves the earlier gateway numbers as they are', async () => {
@@ -222,11 +256,11 @@ describe('StatisticsManager reports data fetches and gateway numbers', () => {
         const earlier = settings({urls: ['https://gw1.example.com'], configuredUrls: ['https://gw1.example.com'], gatewayValidationKey: 'k'})
         container.settingsManager = earlier
         await statisticsManager.__metricsWorker()
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 1, answering: 1})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 1, answering: 1, signedOnly: false})
         container.settingsManager = null
         await statisticsManager.__metricsWorker()
         container.settingsManager = earlier
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 1, answering: 1})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 1, answering: 1, signedOnly: false})
         expect(makeRequest).toHaveBeenCalledTimes(1) //the round without settings requested nothing
     })
 
@@ -235,7 +269,7 @@ describe('StatisticsManager reports data fetches and gateway numbers', () => {
         container.settingsManager = settings({urls: null, configuredUrls: []})
         expect(statisticsManager.getStatistics().dataFetch.gateways).toBeNull()
         await statisticsManager.__metricsWorker()
-        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 0, answering: 0})
+        expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 0, answering: 0, signedOnly: false})
     })
 
     test('the fetch records go out with every answer', () => {

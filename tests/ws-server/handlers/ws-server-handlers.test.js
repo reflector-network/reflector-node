@@ -275,7 +275,7 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
             }
         })
 
-        expect(result).toEqual({urls: ['https://example.com'], challenge: 'challenge'})
+        expect(result).toEqual({urls: ['https://example.com'], challenge: 'challenge', signedOnly: false})
         expect(sharedMock.verifySignature).toHaveBeenCalled()
         expect(nonceManager.setNonce).toHaveBeenCalledWith('gateways', 1)
     })
@@ -290,7 +290,14 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
             }
         })
 
-        expect(result).toEqual({urls: ['ftp://plain.example.com'], challenge: 'challenge', unusable: true})
+        expect(result).toEqual({urls: ['ftp://plain.example.com'], challenge: 'challenge', signedOnly: false, unusable: true})
+    })
+
+    test('the reply carries the stored signedOnly flag, a boolean', () => {
+        const handler = new GatewaysGetHandler()
+        settingsManager.gateways = {urls: ['https://gw.example.com'], configuredUrls: ['https://gw.example.com'], challenge: 'challenge', signedOnly: true}
+        const reply = handler.handle({}, {data: {signature: 'signature', data: {payload: 'https://gateway.example.com?nonce=1'}}})
+        expect(reply).toStrictEqual({urls: ['https://gw.example.com'], challenge: 'challenge', signedOnly: true})
     })
 
     test('the reply carries the list and the challenge, never a key', () => {
@@ -307,15 +314,15 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
 
         settingsManager.gateways = {urls: ['https://gw.example.com'], configuredUrls: ['https://gw.example.com'], challenge: 'challenge', ...keys}
         replies.push(reply())
-        expect(replies[0]).toStrictEqual({urls: ['https://gw.example.com'], challenge: 'challenge'})
+        expect(replies[0]).toStrictEqual({urls: ['https://gw.example.com'], challenge: 'challenge', signedOnly: false})
 
         settingsManager.gateways = {urls: [], configuredUrls: ['ftp://gw.example.com'], challenge: 'challenge', ...keys}
         replies.push(reply())
-        expect(replies[1]).toStrictEqual({urls: ['ftp://gw.example.com'], challenge: 'challenge', unusable: true})
+        expect(replies[1]).toStrictEqual({urls: ['ftp://gw.example.com'], challenge: 'challenge', signedOnly: false, unusable: true})
 
         settingsManager.gateways = {urls: null, configuredUrls: [], challenge: 'challenge', ...keys}
         replies.push(reply())
-        expect(replies[2]).toStrictEqual({urls: [], challenge: 'challenge'})
+        expect(replies[2]).toStrictEqual({urls: [], challenge: 'challenge', signedOnly: false})
 
         expect(JSON.stringify(replies)).not.toMatch(/key-one-value|key-two-value/)
     })
@@ -326,8 +333,30 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
 
         handler.handle({}, {data: {signature: 'signature', data: payload}})
 
-        expect(settingsManager.setGateways).toHaveBeenCalledWith({urls: payload.urls, challenge: payload.challenge})
+        expect(settingsManager.setGateways).toHaveBeenCalledWith({urls: payload.urls, challenge: payload.challenge, signedOnly: undefined})
         expect(nonceManager.setNonce).toHaveBeenCalledWith('gateways', 1)
+    })
+
+    test('a post with a signedOnly that is not a boolean reaches setGateways unchanged, and its refusal throws out of the handler', () => {
+        const handler = new GatewaysPostHandler()
+        const payload = {nonce: 1, urls: ['https://new.example.com'], challenge: 'new-challenge', signedOnly: 'yes'}
+        settingsManager.setGateways.mockImplementation(() => {
+            throw new Error('Gateway signedOnly must be a boolean')
+        })
+
+        expect(() => handler.handle({}, {data: {signature: 'signature', data: payload}})).toThrow('Gateway signedOnly must be a boolean')
+
+        expect(settingsManager.setGateways).toHaveBeenCalledTimes(1)
+        expect(settingsManager.setGateways.mock.calls[0][0].signedOnly).toBe('yes')
+    })
+
+    test('passes the signedOnly flag of the post to setGateways', () => {
+        const handler = new GatewaysPostHandler()
+        const payload = {nonce: 1, urls: ['https://new.example.com'], challenge: 'new-challenge', signedOnly: true}
+
+        handler.handle({}, {data: {signature: 'signature', data: payload}})
+
+        expect(settingsManager.setGateways).toHaveBeenCalledWith({urls: payload.urls, challenge: payload.challenge, signedOnly: true})
     })
 })
 
