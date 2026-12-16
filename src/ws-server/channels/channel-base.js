@@ -48,6 +48,13 @@ class ChannelBase {
         return this.__ws?.readyState === WebSocket.OPEN
     }
 
+    /**
+     * @returns {number} bytes the socket has accepted and not yet sent
+     */
+    get bufferedAmount() {
+        return this.__ws?.bufferedAmount ?? 0
+    }
+
     validated() {
         this.__isValidated = true
     }

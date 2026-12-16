@@ -7,6 +7,7 @@ const Trades = require('../../../src/domain/prices/trades-cache')
 const TradesManager = require('../../../src/domain/prices/trades-manager')
 const {stopTradesManagersAfterEach} = require('../../helpers/stop-trades-managers')
 const logger = require('../../../src/logger')
+const {resetPeerRefusals} = require('../../../src/domain/nodes/peer-refusals')
 
 stopTradesManagersAfterEach(TradesManager)
 
@@ -51,6 +52,17 @@ afterEach(() => {
 afterEach(() => {
     nowSpy.mockRestore()
 })
+
+/**
+ * Adds an oracle of the given pair to the node's config, so peers' items for that pair are kept
+ * @param {string} dataSource - data source of the oracle
+ * @param {Asset} baseAsset - base asset of the oracle
+ * @param {number} [type] - contract type
+ */
+function listPair(dataSource, baseAsset, type = ContractTypes.ORACLE) {
+    const contractId = `${dataSource}_${baseAsset.code}`
+    container.settingsManager.config.contracts.set(contractId, {contractId, type, dataSource, baseAsset})
+}
 
 /**
  * @param {object} [overrides] - fields merged over a well-formed item
@@ -108,6 +120,7 @@ describe('addSyncData validation', () => {
         const issuer = Keypair.random().publicKey()
         const oddAssets = [new Asset(2, 'WRAPPED-BTC'), new Asset(1, `USDC:${issuer}`)]
         const oddMap = new AssetsMap('pubnet_1', new Asset(2, 'BASE_X'), oddAssets)
+        listPair('pubnet_1', new Asset(2, 'BASE_X'))
         const payload = {
             'pubnet_1_BASE_X': {
                 [timestamp]: {
@@ -139,6 +152,7 @@ describe('addSyncData validation', () => {
         //gossips its code
         const tickerAssets = [new Asset(2, 'EU R'), new Asset(2, 'A\nB')]
         const honestMap = new AssetsMap('forex', new Asset(2, 'USD'), tickerAssets).toPlainObject()
+        listPair('forex', new Asset(2, 'USD'))
         const tm = feed({'forex_USD': {[timestamp]: {assetsMap: honestMap, trades: [[{volume: '5', quoteVolume: '6', source: 'ecb'}], []]}}})
 
         const data = tm.__trades.getTradesData('forex_USD', timestamp, tickerAssets)
@@ -265,6 +279,7 @@ describe('addSyncData validation', () => {
         //a node of an earlier release appends both codes of every forex subscription to forex_USD, so a thousand
         //subscriptions make an honest map of two thousand and two assets
         const fxMap = new AssetsMap('forex', new Asset(2, 'USD'), [new Asset(2, 'EUR'), new Asset(2, 'GBP')])
+        listPair('forex', new Asset(2, 'USD'))
         for (let i = 0; i < 1000; i++)
             fxMap.push([new Asset(2, `B${i}`), new Asset(2, `Q${i}`)])
         const row = fxMap.assets.map((a, i) => [{volume: BigInt(1000 + i), quoteVolume: 10n ** 14n, source: 'ecb'}])
@@ -289,6 +304,7 @@ describe('addSyncData validation', () => {
         expect(reserve.toString()).toHaveLength(46)
         const honest = gossiped(new AssetsMap('pubnet', usdc, [token]), [[{volume: 10n ** 16n, quoteVolume: reserve}]])
         const pubnetKey = `pubnet_${usdc.code}`
+        listPair('pubnet', usdc, ContractTypes.ORACLE_BEAM)
 
         const tm = feed({[pubnetKey]: {[timestamp]: honest}})
 
@@ -324,6 +340,9 @@ describe('addSyncData validation', () => {
 
     for (const [name, payload] of Object.entries(malformed)) {
         test(`rejects an item where ${name} and reading it yields no data for that peer`, async () => {
+            //the pairs the two key cases name are in the config, so the key comparison is what refuses them
+            listPair('forex', new Asset(2, 'USD'))
+            listPair('exchanges', new Asset(2, 'EUR'))
             const tm = feed({[key]: {[timestamp]: payload}})
 
             const data = await tm.getTradesData('exchanges', assetsMap.baseAsset, assets, timestamp)
@@ -363,6 +382,8 @@ describe('addSyncData validation', () => {
     test('drops a message that carries more keys than the cap', () => {
         const payload = {}
         for (let i = 0; i < 70; i++) {
+            //every pair is in the config, so only the cap on keys can keep the items out
+            listPair('exchanges', new Asset(2, `C${i}`))
             payload[`exchanges_C${i}`] = {
                 [timestamp]: {
                     assetsMap: {source: 'exchanges', baseAsset: {type: 2, code: `C${i}`}, assets: [{type: 2, code: 'BTC'}]},
@@ -376,6 +397,86 @@ describe('addSyncData validation', () => {
         expect(tm.__trades.getTradesData('exchanges_C0', timestamp, [assets[0]]).get(peer)).toBeFalsy()
     })
 
+})
+
+describe('a peer item names a source and base asset of the current config', () => {
+    const issuer = Keypair.random().publicKey()
+    const stellarBase = new Asset(1, `USDC:${issuer}`)
+    const beamKey = `pubnet_${stellarBase.code}`
+
+    beforeEach(() => {
+        listPair('pubnet', stellarBase, ContractTypes.ORACLE_BEAM)
+    })
+
+    /**
+     * @param {*} source - source of the item
+     * @param {{type: number, code: string}} base - base asset of the item
+     * @returns {object} an item as a peer sends it
+     */
+    function itemOf(source, base) {
+        return {assetsMap: {source, baseAsset: base, assets: [{type: 2, code: 'BTC'}]}, trades: [[{volume: '1', quoteVolume: '2', source: 'binance'}]]}
+    }
+
+    /**
+     * @param {string} itemKey - key the item is filed under
+     * @param {object} sent - the item
+     * @returns {boolean} whether the node holds the item after it arrived
+     */
+    function isKept(itemKey, sent) {
+        return feed({[itemKey]: {[timestamp]: sent}}).__trades.hasData(peer, itemKey, timestamp)
+    }
+
+    const longSource = 'x'.repeat(64)
+    const refused = {
+        'a long string': [`${longSource}_USD`, itemOf(longSource, {type: 2, code: 'USD'})],
+        'an object': ['[object Object]_USD', itemOf({a: 'b'}, {type: 2, code: 'USD'})],
+        'an array': ['exchanges_USD', itemOf(['exchanges'], {type: 2, code: 'USD'})],
+        'a number': ['7_USD', itemOf(7, {type: 2, code: 'USD'})],
+        'null': ['null_USD', itemOf(null, {type: 2, code: 'USD'})],
+        'a source the config does not have': ['forex_USD', itemOf('forex', {type: 2, code: 'USD'})],
+        'a base code the beam of that source does not have': ['pubnet_EUR', itemOf('pubnet', {type: 2, code: 'EUR'})],
+        'the base code of the oracle with another type': ['exchanges_USD', itemOf('exchanges', {type: 1, code: 'USD'})]
+    }
+    for (const [name, [itemKey, sent]] of Object.entries(refused)) {
+        test(`refuses an item whose source is ${name}`, () => {
+            expect(isKept(itemKey, sent)).toBe(false)
+            expect(container.tradesManager.__trades.__trades.get(peer)).toBeUndefined()
+        })
+    }
+
+    test('the validator refuses every case of the table with the same text', () => {
+        const {validatePriceSyncItem} = require('../../../src/domain/prices/price-sync-validator')
+        const {getConfigSyncSources} = require('../../../src/domain/prices/sync-sources')
+        const sources = getConfigSyncSources(container.settingsManager.config)
+
+        for (const [itemKey, sent] of Object.values(refused))
+            expect(() => validatePriceSyncItem(itemKey, timestamp, sent, now, 2 * 60 * minute, sources))
+                .toThrow('source and base asset are not those of an oracle or beam of the current config')
+    })
+
+    test('takes the pair of the oracle and the pair of the beam', () => {
+        expect(isKept(key, itemOf('exchanges', {type: 2, code: 'USD'}))).toBe(true)
+        expect(isKept(beamKey, itemOf('pubnet', {type: 1, code: stellarBase.code}))).toBe(true)
+    })
+
+    test('a config change that adds a pair makes the node take its items from then on', () => {
+        const forexItem = itemOf('forex', {type: 2, code: 'USD'})
+        expect(isKept('forex_USD', forexItem)).toBe(false)
+
+        listPair('forex', new Asset(2, 'USD'))
+
+        const tm = container.tradesManager
+        tm.addSyncData(peer, {forex_USD: {[timestamp]: forexItem}})
+        expect(tm.__trades.hasData(peer, 'forex_USD', timestamp)).toBe(true)
+    })
+
+    test('a node with no config refuses the items of an oracle pair and of a beam pair', () => {
+        container.settingsManager.config = undefined
+
+        expect(isKept(key, itemOf('exchanges', {type: 2, code: 'USD'}))).toBe(false)
+        expect(isKept(beamKey, itemOf('pubnet', {type: 1, code: stellarBase.code}))).toBe(false)
+        logger.error.mockClear() //the node has no key list to build either, which is the error the suite otherwise forbids
+    })
 })
 
 describe('timestamps per key are bounded by the heartbeat', () => {
@@ -468,5 +569,52 @@ describe('timestamps per key are bounded by the heartbeat', () => {
 
         expect(tm.__trades.getTradesData(key, later + minute, assets).get(peer)).toBeFalsy()
         expect(tm.__trades.getTradesData(key, later, assets).get(peer)).toBeFalsy()
+    })
+})
+
+describe('refused peer data is counted, not logged one by one', () => {
+    const summaryLines = () => logger.debug.mock.calls.map(call => call[0]).filter(line => line?.msg === 'Refused peer data')
+
+    beforeEach(() => {
+        jest.useFakeTimers({doNotFake: ['Date']})
+        logger.debug.mockClear()
+    })
+
+    afterEach(() => {
+        resetPeerRefusals()
+        jest.useRealTimers()
+    })
+
+    test('an honest frame writes no line and its items are stored as today', () => {
+        const tm = feed({[key]: {[timestamp]: item()}})
+        jest.advanceTimersByTime(minute)
+        expect(logger.debug.mock.calls.filter(call => call[0]?.node === peer)).toHaveLength(0)
+        expect(tm.__trades.getTradesData(key, timestamp, assets).get(peer)).toBeTruthy()
+    })
+
+    test('a key of the config whose entries are refused one by one is counted under entries, with the validator\'s first reason', () => {
+        feed({[key]: {[timestamp]: {bad: 1}, [timestamp - minute]: {bad: 2}}})
+        jest.advanceTimersByTime(minute)
+        const lines = summaryLines()
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).toMatchObject({node: peer, frames: 0, keys: 0, entries: 2, key})
+        expect(typeof lines[0].reason).toBe('string')
+        expect(lines[0].reason.length).toBeGreaterThan(0)
+    })
+
+    test('a key not in the config is refused as a whole and counted with its reason', () => {
+        feed({'unknown_EUR': {[timestamp]: item(), [timestamp - minute]: item()}})
+        jest.advanceTimersByTime(minute)
+        const lines = summaryLines()
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).toMatchObject({node: peer, keys: 1, entries: 0, key: 'unknown_EUR', reason: 'key is not one the current config makes'})
+    })
+
+    test('a key of the config whose data is not an object is counted as a refused key', () => {
+        feed({[key]: 'text'})
+        jest.advanceTimersByTime(minute)
+        const lines = summaryLines()
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).toMatchObject({node: peer, keys: 1, entries: 0, key, reason: 'key data is not an object'})
     })
 })

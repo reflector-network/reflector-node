@@ -2,6 +2,7 @@
 jest.mock('../../../src/domain/nodes/nodes-manager', () => ({
     broadcast: jest.fn(() => Promise.resolve()),
     sendTo: jest.fn(() => Promise.resolve()),
+    getUnsentBytes: jest.fn(() => 0),
     getConnectedNodes: jest.fn(() => [])
 }))
 

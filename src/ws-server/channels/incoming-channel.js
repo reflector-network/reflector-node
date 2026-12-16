@@ -3,7 +3,8 @@
  * @typedef {import('ws').WebSocket} WebSocket
  * */
 const {v4: uuidv4} = require('uuid')
-const constants = require('../contstants')
+const container = require('../../domain/container')
+const {peerText} = require('../handshake-texts')
 const ChannelBase = require('./channel-base')
 const ChannelTypes = require('./channel-types')
 
@@ -22,7 +23,8 @@ class IncomingChannel extends ChannelBase {
         ws.id = uuidv4()
         this.__ws = ws
         this.pubkey = pubkey
-        this.authPayload = constants.payloadPrefix + uuidv4()
+        //this node listens, and the dialler is the key in the pubkey header
+        this.authPayload = peerText(container.settingsManager.appConfig.publicKey, pubkey, uuidv4())
         this.__assignListeners()
         this.__startPingPong()
     }

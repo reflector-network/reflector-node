@@ -242,28 +242,42 @@ async function submitTransaction(network, sorobanRpc, pendingTx, signatures, run
     throw new Error(`Failed to submit transaction. ${JSON.stringify(runnerInfo)}. Tx type: ${pendingTx.type}, hash: ${hash}`)
 }
 
+const eventsPageSize = 1000
+const maxEventPages = 50
+
 /**
+ * Reads the contract events from a ledger on, page by page. The first page starts at the ledger; every later page
+ * continues from the cursor of the answer before it. The read stops at the ledger of the last event read, and the next
+ * read continues from there, when a page is still full and the read cannot go on: at the maxEventPages cap, and when
+ * the answer has no cursor or the cursor that was sent. A read that ends on a short or an empty page returns the latest
+ * ledger of the answer.
  * @param {string} contractId - contract id
  * @param {number} lastProcessedLedger - last processed ledger
  * @param {string[]} sorobanRpc - soroban rpc urls
  * @returns {Promise<{events: any[], lastLedger: number}>}
  */
 async function getLastContractEvents(contractId, lastProcessedLedger, sorobanRpc) {
-    const limit = 1000
     const events = new Map()
-    let hasMore = true
     let latestLedger = null
-    let cursorLedger = null
-    while (hasMore) {
-        const eventsResponse = await loadEvents(cursorLedger ? cursorLedger : lastProcessedLedger, limit, sorobanRpc, contractId)
-        if (eventsResponse.events.length < limit)
-            hasMore = false
-        latestLedger = eventsResponse.latestLedger
-        if (eventsResponse.events.length === 0)
+    let cursor = null
+    for (let page = 1; page <= maxEventPages; page++) {
+        const response = await loadEvents(lastProcessedLedger, eventsPageSize, sorobanRpc, contractId, cursor)
+        latestLedger = response.latestLedger
+        if (response.events.length === 0)
             break
-        eventsResponse.events.forEach(e => events.set(e.id, e))
-        cursorLedger = eventsResponse.events[eventsResponse.events.length - 1].ledger - 1
-        logger.debug({msg: 'Loaded events', contract: contractId, eventCount: events.size, hasMore, lastEventLedger: cursorLedger})
+        response.events.forEach(e => events.set(e.id, e))
+        const lastEvent = response.events[response.events.length - 1]
+        logger.debug({msg: 'Loaded events', contract: contractId, eventCount: events.size, page, lastEventLedger: lastEvent.ledger})
+        if (response.events.length < eventsPageSize)
+            break
+        //a full page that cannot be followed or may not be: the next read continues from its last event, so nothing after it is skipped
+        if (!response.cursor || response.cursor === cursor)
+            return {events: [...events.values()], lastLedger: lastEvent.ledger}
+        if (page === maxEventPages) {
+            logger.warn({msg: 'Contract events read stopped at the page cap; the next read continues from the last event read', contract: contractId, pages: maxEventPages, lastLedger: lastEvent.ledger})
+            return {events: [...events.values()], lastLedger: lastEvent.ledger}
+        }
+        cursor = response.cursor
     }
 
     return {events: [...events.values()], lastLedger: latestLedger}
@@ -280,10 +294,12 @@ async function getEventsLedgerInfo(sorobanRpc, contractId) {
     return {oldestLedger, latestLedger}
 }
 
-async function loadEvents(startLedger, limit, sorobanRpc, contractId) {
+async function loadEvents(startLedger, limit, sorobanRpc, contractId, cursor) {
+    const filters = [{type: 'contract', contractIds: [contractId]}]
+    const request = cursor ? {filters, cursor, limit} : {filters, startLedger, limit}
     return await makeServerRequest(sorobanRpc, async (server) => {
         try {
-            const data = await server.getEvents({filters: [{type: 'contract', contractIds: [contractId]}], startLedger, limit})
+            const data = await server.getEvents(request)
             return data
         } catch (e) {
             logger.error({msg: 'Error loading events', contract: contractId, startLedger, err: e.message})

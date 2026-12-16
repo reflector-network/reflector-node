@@ -134,7 +134,9 @@ async function loadLastEvents(contractId, lastProcessedLedger, sorobanRpc) {
     return {events, lastLedger}
 }
 
-const minSyncDataEntries = 4096
+//a SYNC map is refused above this many entries. It stays above the most entries one frame can hold (22,466 of the
+//shortest form in 1 MiB), so an honest agreed map that arrives is never refused
+const maxSyncDataEntries = 32768
 const maxSyncDataSignatures = 128
 const maxSignatureLength = 128 //base64 of a 64-byte ed25519 signature is 88 characters; 128 leaves room and bounds the string
 const pubkeyLength = 56 //ed25519 strkey
@@ -226,6 +228,13 @@ class SubscriptionContractManager {
     __subscriptions = new Map()
 
     /**
+     * The ids of every subscription that is active in the contract (status 0) as of the events applied so far, whatever
+     * data sources this node has: the sync map is pruned by it, and every node must prune by the same set
+     * @type {Set<string>}
+     */
+    __activeIds = new Set()
+
+    /**
      * @type {SubscriptionsSyncData}
      */
     __lastSyncData = null
@@ -248,6 +257,19 @@ class SubscriptionContractManager {
     __lastLedger = null
 
     /**
+     * The event read that is running, if any; cleared when it settles
+     * @type {{startLedger: number, promise: Promise<{events: any[], lastLedger: number}>}|null}
+     */
+    __eventsRead = null
+
+    /**
+     * The result of the last read that settled and was not applied yet. A tick whose bound expired never applies its
+     * read; the next tick that asks for the same range takes this result instead of reading again
+     * @type {{startLedger: number, result: {events: any[], lastLedger: number}}|null}
+     */
+    __eventsLeft = null
+
+    /**
      * Reads the subscriptions stored in the contract; writes nothing
      * @param {string[]} sorobanRpc - soroban rpc
      * @return {Promise<any[]>} raw subscriptions
@@ -263,6 +285,7 @@ class SubscriptionContractManager {
      */
     __applySubscriptionsData(rawData) {
         this.__subscriptions.clear()
+        this.__activeIds.clear()
         for (const raw of rawData)
             this.__setSubscription(raw)
         logger.trace({msg: `Loaded subscriptions`, contract: this.contractId, count: this.__subscriptions.size})
@@ -275,8 +298,11 @@ class SubscriptionContractManager {
     __setSubscription(raw) {
         try {
             if (!(raw && raw.status === 0)) {//only active subscriptions, raw can be null if the subscription was deleted
+                if (raw && raw.id !== undefined && raw.id !== null)
+                    this.__activeIds.delete(String(raw.id))
                 return
             }
+            this.__activeIds.add(String(raw.id)) //before the source check: it does not depend on this node's data sources
             const base = getNormalizedAsset(raw.base)
             const quote = getNormalizedAsset(raw.quote)
 
@@ -343,11 +369,35 @@ class SubscriptionContractManager {
      * @param {number} startLedger - ledger to read from
      * @return {Promise<{events: any[], lastLedger: number}>}
      */
-    async __readEvents(sorobanRpc, startLedger) {
-        logger.debug({msg: 'Processing events', contract: this.contractId, startLedger})
-        const {events, lastLedger} = await loadLastEvents(this.contractId, startLedger, sorobanRpc)
-        logger.debug({msg: 'Loaded events', contract: this.contractId, count: events.length, newLastLedger: lastLedger})
-        return {events, lastLedger}
+    __readEvents(sorobanRpc, startLedger) {
+        const running = this.__eventsRead
+        if (running) {
+            //a read of the same range is shared; a read of another range waits for it: one read at a time
+            if (running.startLedger === startLedger)
+                return running.promise
+            return running.promise.then(() => undefined, () => undefined).then(() => this.__readEvents(sorobanRpc, startLedger))
+        }
+        const left = this.__eventsLeft
+        if (left) {//a read that settled after the tick that asked for it gave up is handed on once, to the same range
+            this.__eventsLeft = null
+            if (left.startLedger === startLedger)
+                return Promise.resolve(left.result)
+        }
+        const promise = (async () => {
+            logger.debug({msg: 'Processing events', contract: this.contractId, startLedger})
+            const {events, lastLedger} = await loadLastEvents(this.contractId, startLedger, sorobanRpc)
+            logger.debug({msg: 'Loaded events', contract: this.contractId, count: events.length, newLastLedger: lastLedger})
+            return {events, lastLedger}
+        })()
+        const entry = {startLedger, promise}
+        this.__eventsRead = entry
+        promise.then(result => {
+            this.__eventsRead = null
+            this.__eventsLeft = {startLedger, result} //processLastEvents clears it once it applied the result
+        }, () => {
+            this.__eventsRead = null
+        })
+        return promise
     }
 
     /**
@@ -373,8 +423,9 @@ class SubscriptionContractManager {
         const {settingsManager} = container
         const {sorobanRpc} = settingsManager.getBlockchainConnectorSettings()
 
-        //every rpc read comes first and writes nothing, so reads a deadline abandoned cannot change this manager when
-        //they answer late: only the code below writes it, and it runs only once the reads have resolved
+        //every rpc read comes first and writes nothing, so a read a deadline abandoned does not change this manager when it
+        //answers late: the result is kept, and the next tick that asks for the same start ledger applies it. Only the code
+        //below writes the manager, and it runs only once the reads have resolved
         const read = await bound(this.__readLastEvents(sorobanRpc))
         //the full reload - on the first tick after boot, and whenever the cursor falls out of the rpc's event range -
         //takes ceil(lastSubscriptionId / 50) sequential batches, which no fixed tick budget covers as the contract grows:
@@ -389,6 +440,7 @@ class SubscriptionContractManager {
         }
         const {events, lastLedger} = reload || read
         this.__lastLedger = lastLedger
+        this.__eventsLeft = null
 
         const triggerEvents = events
         for (const event of triggerEvents) {
@@ -411,6 +463,7 @@ class SubscriptionContractManager {
                         {
                             const id = event.value[0] || event.value
                             logger.debug({msg: 'Subscription event', subscriptionId: id, eventTopic, contract: this.contractId})
+                            this.__activeIds.delete(String(id))
                             if (this.__subscriptions.has(id))
                                 this.__subscriptions.delete(id)
                         }
@@ -446,13 +499,8 @@ class SubscriptionContractManager {
      */
     async trySetRawSyncData(rawSyncData, sender) {
         try {
-            //syncData accumulates one entry per subscription that has ever triggered and is never pruned, so the cap is
-            //derived from the set the cluster has already agreed on rather than from the live subscription count, which
-            //churn leaves far behind. __lastSyncData only advances on a majority-signed item, so a peer cannot ratchet
-            //the cap on its own; the headroom is the live count because only a live subscription can newly trigger this
-            //tick (subscriptions-processor.js:169), which bounds honest growth exactly
-            const maxEntries = Math.max(minSyncDataEntries, (this.__lastSyncData?.size || 0) + this.__subscriptions.size)
-            const {data, signatures} = parseRawSyncData(rawSyncData, maxEntries)
+            //a fixed cap, so a map the cluster agreed on is never refused whatever this node holds or has loaded
+            const {data, signatures} = parseRawSyncData(rawSyncData, maxSyncDataEntries)
             const newSyncData = new SubscriptionsSyncData(data)
             await newSyncData.calculateHash()
             newSyncData.tryAddSignature(signatures)
@@ -494,6 +542,13 @@ class SubscriptionContractManager {
             this.__lastSyncData = syncItem
             logger.debug({msg: 'New sync data set for contract', contract: this.contractId, timestamp: syncItem.timestamp, hash: syncItem.hashBase64, signatures: syncItem.__signatures.map(s => s.pubkey).join(',')})
         }
+    }
+
+    /**
+     * @returns {Set<string>} ids of the subscriptions active in the contract, as decimal strings
+     */
+    get activeSubscriptionIds() {
+        return this.__activeIds
     }
 
     get lastSyncData() {

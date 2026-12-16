@@ -39,6 +39,14 @@ class Node {
     }
 
     /**
+     * @param {ChannelTypes} channelType - the channel type
+     * @returns {number} bytes the channel's socket holds unsent
+     */
+    getUnsentBytes(channelType) {
+        return this.__getChannel(channelType)?.bufferedAmount ?? 0
+    }
+
+    /**
      * @param {message} message - the message to send
      * @param {ChannelTypes} channelType - the channel type
      */

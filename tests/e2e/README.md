@@ -25,8 +25,8 @@ per scenario to `tests/e2e/reports/`.
 - S1 creates a subscription whose webhook is a new [webhook.site](https://webhook.site) endpoint: nodes refuse webhook
   urls on loopback and private addresses, so the endpoint must be public. The subscription is cancelled afterwards.
 - For GW1, GW2 and `gateway-checks.js`, two gateway images on this machine: `reflectornet/reflector-gateway:v1.0.7`
-  (`docker pull` it) and `reflector-gateway-e2e:1.2.0`, built in the `../gateway` checkout with `node build.js` and
-  `docker build -f docker/Dockerfile -t reflector-gateway-e2e:1.2.0 .` GW1 and GW2 skip when one is missing.
+  (`docker pull` it) and `reflector-gateway-e2e:1.2.1`, built in the `../gateway` checkout with `node build.js` and
+  `docker build -f docker/Dockerfile -t reflector-gateway-e2e:1.2.1 .` GW1 and GW2 skip when one is missing.
 - For the same three, a node image that tells old and new gateways apart and whose exchanges connector signs
   requests (2.2.0 or later), and one that holds the batch encryption and reads the encrypted metrics answer
   (0.14.0-rc5 or later). An image built from a tree that pins an older connector cannot pass: GW1 and GW2 ask each

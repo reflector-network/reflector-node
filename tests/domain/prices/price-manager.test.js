@@ -666,6 +666,8 @@ describe('getPricesForPair', () => {
     test('a forex side keeps the median, not the volume rule', async () => {
         const usd = new Asset(2, 'USD')
         const eur = new Asset(2, 'EUR')
+        //a forex oracle of the config makes forex_USD a key the peers' items are kept for
+        container.settingsManager.config.contracts.set('fx', {type: ContractTypes.ORACLE, contractId: 'fx', dataSource: 'forex', baseAsset: usd, assets: []})
         //own prices 100, 101 and 102: the median is 101, all dollars over all coins would be 100.6
         feedTradesData('forex_USD', new AssetsMap('forex', usd, [eur]), [2 * minute, 3 * minute], () => [
             {volume: 300n, quoteVolume: 3n, source: 'a'},

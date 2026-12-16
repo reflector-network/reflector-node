@@ -590,6 +590,107 @@ describe('processLastEvents', () => {
     })
 })
 
+describe('one event read at a time', () => {
+    const held = () => {
+        const reads = []
+        getLastContractEvents.mockImplementation((contract, start) => new Promise((resolve, reject) => {
+            reads.push({start, resolve: lastLedger => resolve({events: [], lastLedger}), reject})
+        }))
+        return reads
+    }
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+
+    test('a second tick while a read is running starts no second read; both get the same result', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        const reads = held()
+
+        const first = mgr.__readEvents(['rpc'], 500)
+        const second = mgr.__readEvents(['rpc'], 500)
+        reads[0].resolve(321)
+
+        expect(await first).toEqual({events: [], lastLedger: 321})
+        expect(await second).toEqual({events: [], lastLedger: 321})
+        expect(getLastContractEvents).toHaveBeenCalledTimes(1)
+    })
+
+    test('a full reload asked while a read from another ledger runs waits for it and reads from its own ledger', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        let inFlight = 0
+        let maxInFlight = 0
+        const starts = []
+        getLastContractEvents.mockImplementation(async (contract, start) => {
+            starts.push(start)
+            maxInFlight = Math.max(maxInFlight, ++inFlight)
+            await flush()
+            inFlight--
+            return {events: [], lastLedger: start + 1}
+        })
+
+        const incremental = mgr.__readEvents(['rpc'], 500)
+        const reload = mgr.__readEvents(['rpc'], 640)
+
+        expect((await incremental).lastLedger).toBe(501)
+        expect((await reload).lastLedger).toBe(641)
+        expect(starts).toEqual([500, 640])
+        expect(maxInFlight).toBe(1)
+    })
+
+    test('a read that settles after its tick gave up is applied by the next tick, with no new read', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        mgr.__lastLedger = 500
+        const reads = held()
+        const never = new Promise(() => {})
+
+        const tick1 = mgr.processLastEvents(() => never) //the bound expired: the tick never applies its read
+        tick1.catch(() => {})
+        await flush()
+        expect(reads).toHaveLength(1)
+        reads[0].resolve(777) //settles before the next tick
+        await flush()
+
+        await mgr.processLastEvents()
+
+        expect(getLastContractEvents).toHaveBeenCalledTimes(1)
+        expect(mgr.__lastLedger).toBe(777)
+        //the next tick continues from there
+        const next = mgr.processLastEvents()
+        await flush()
+        expect(reads).toHaveLength(2)
+        expect(reads[1].start).toBe(777)
+        reads[1].resolve(800)
+        await next
+    })
+
+    test('a read left for another ledger is discarded', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        const reads = held()
+        const first = mgr.__readEvents(['rpc'], 500)
+        reads[0].resolve(777)
+        await first
+
+        const other = mgr.__readEvents(['rpc'], 640)
+        await flush()
+        expect(reads).toHaveLength(2)
+        reads[1].resolve(900)
+        expect((await other).lastLedger).toBe(900)
+    })
+
+    test('a rejected read clears the guard, so the next tick starts a new read', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        const reads = held()
+
+        const first = mgr.__readEvents(['rpc'], 500)
+        reads[0].reject(new Error('rpc down'))
+        await expect(first).rejects.toThrow('rpc down')
+
+        const second = mgr.__readEvents(['rpc'], 500)
+        await flush()
+        expect(reads).toHaveLength(2)
+        reads[1].resolve(600)
+        expect((await second).lastLedger).toBe(600)
+    })
+})
+
 describe('sync data', () => {
     test('verified + newer timestamp → __lastSyncData is set', () => {
         const mgr = new SubscriptionContractManager('c1')
@@ -855,46 +956,131 @@ describe('trySetRawSyncData payload shape', () => {
         return {size, timestamp: 1_700_000_000_000}
     }
 
-    test('a cold contract accepts a payload at the floor', async () => {
-        const manager = new SubscriptionContractManager('contract-1')
-        //nothing agreed and nothing live, so the cap is the floor: minSyncDataEntries
+    /**
+     * @returns {Object.<string, {lastNotification: number, lastPrice: string}>} the most entries of the shortest form that
+     * fit one frame
+     */
+    function fullestFrameMap() {
+        const syncData = {}
+        const constants = require('../../../src/ws-server/contstants')
+        let bytes = Buffer.byteLength('{"data":{"syncData":{},"timestamp":1700000040000},"signatures":[]}')
+        for (let id = 0; ; id++) {
+            //"<id>":{"lastNotification":0,"lastPrice":"0"}, and a comma
+            const entryBytes = String(id).length + 3 + Buffer.byteLength('{"lastNotification":0,"lastPrice":"0"}') + 1
+            if (bytes + entryBytes > constants.maxPayload)
+                return syncData
+            bytes += entryBytes
+            syncData[String(id)] = {lastNotification: 0, lastPrice: '0'}
+        }
+    }
 
-        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(4096), timestamp: 1_700_000_040_000}, signatures: []})
+    test('a node with no agreed map takes a 1 MiB map of the shortest entries', async () => {
+        const manager = new SubscriptionContractManager('contract-1')
+        const syncData = fullestFrameMap()
+        expect(Object.keys(syncData).length).toBeGreaterThan(22000)
+
+        await manager.trySetRawSyncData({data: {syncData, timestamp: 1_700_000_040_000}, signatures: []})
 
         expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
     })
 
-    test('a cold contract rejects a payload one entry above the floor', async () => {
+    test('the cap is above the most entries that fit in a frame', () => {
+        expect(Object.keys(fullestFrameMap()).length).toBeLessThan(32768)
+    })
+
+    test('a map of 32,768 entries is taken', async () => {
         const manager = new SubscriptionContractManager('contract-1')
 
-        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(4097), timestamp: 1_700_000_040_000}, signatures: []})
+        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(32768), timestamp: 1_700_000_040_000}, signatures: []})
+
+        expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
+    })
+
+    test('a map of 32,769 entries is refused with "Rejected raw sync data"', async () => {
+        const logger = require('../../../src/logger')
+        logger.warn.mockClear()
+        const manager = new SubscriptionContractManager('contract-1')
+
+        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(32769), timestamp: 1_700_000_040_000}, signatures: []}, 'GPEER')
 
         expect(SubscriptionsSyncData).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({msg: 'Rejected raw sync data', contract: 'contract-1'}))
     })
 
-    test('a churned contract accepts the agreed set plus one tick of live triggers', async () => {
+    test('a restarted node takes an agreed map of 10,000 entries, whatever subscriptions it lists', async () => {
         const manager = new SubscriptionContractManager('contract-1')
-        //5000 subscriptions have ever triggered, only 10 are still live. A cap read off the live count would sit at the
-        //floor and reject this payload forever, freezing sync and firing every subscription by heartbeat every tick
-        manager.__lastSyncData = agreedSyncData(5000)
-        for (let i = 0; i < 10; i++)
-            manager.__subscriptions.set(BigInt(i), {id: BigInt(i), webhook: []})
 
-        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(5005), timestamp: 1_700_000_040_000}, signatures: []})
+        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(10000), timestamp: 1_700_000_040_000}, signatures: []})
 
         expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
     })
 
-    test('a churned contract still refuses a payload above the derived cap', async () => {
+    test('the cap does not follow the agreed map or the live subscriptions', async () => {
         const manager = new SubscriptionContractManager('contract-1')
-        //the cap is 5000 agreed + 10 live, and no honest peer can produce a 5011th entry in a single tick
         manager.__lastSyncData = agreedSyncData(5000)
         for (let i = 0; i < 10; i++)
             manager.__subscriptions.set(BigInt(i), {id: BigInt(i), webhook: []})
 
         await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(5011), timestamp: 1_700_000_040_000}, signatures: []})
 
-        expect(SubscriptionsSyncData).not.toHaveBeenCalled()
+        expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
+    })
+})
+
+describe('the ids active in the contract', () => {
+    const rawEvent = (topic, value) => ({topic: ['subscriptions', topic], value, timestamp: 1})
+
+    async function process(manager, events) {
+        getLastContractEvents.mockResolvedValue({events, lastLedger: 101})
+        manager.__lastLedger = 100
+        await manager.processLastEvents()
+    }
+
+    test('a subscription whose source the node has no provider for is active, and is not in the node\'s own list', () => {
+        dataSourcesManager.has.mockImplementation(source => source !== 'forex')
+        const manager = new SubscriptionContractManager('contract-1')
+
+        manager.__applySubscriptionsData([
+            makeRawSubscription({id: 1n}),
+            makeRawSubscription({id: 2n, base: {source: 'forex', asset: 'EUR'}}),
+            makeRawSubscription({id: 3n, status: 1})
+        ])
+
+        expect([...manager.activeSubscriptionIds].sort()).toEqual(['1', '2'])
+        expect(manager.subscriptions.map(s => s.id)).toEqual([1n])
+    })
+
+    test('a created event for a source the node has no provider for makes its id active and adds no subscription', async () => {
+        dataSourcesManager.has.mockImplementation(source => source !== 'forex')
+        const manager = new SubscriptionContractManager('contract-1')
+        manager.__isInitialized = true
+
+        await process(manager, [rawEvent('created', [9n, makeRawSubscription({base: {source: 'forex', asset: 'EUR'}})])])
+
+        expect([...manager.activeSubscriptionIds]).toEqual(['9'])
+        expect(manager.subscriptions).toEqual([])
+    })
+
+    test('created and deposited add an id, suspended and cancelled delete it', async () => {
+        const manager = new SubscriptionContractManager('contract-1')
+        manager.__isInitialized = true
+
+        await process(manager, [rawEvent('created', [7n, makeRawSubscription()]), rawEvent('created', [8n, makeRawSubscription()])])
+        expect([...manager.activeSubscriptionIds].sort()).toEqual(['7', '8'])
+
+        await process(manager, [rawEvent('suspended', [7n]), rawEvent('cancelled', 8n)])
+        expect(manager.activeSubscriptionIds.size).toBe(0)
+
+        await process(manager, [rawEvent('deposited', [7n, makeRawSubscription()])])
+        expect([...manager.activeSubscriptionIds]).toEqual(['7'])
+    })
+
+    test('a full reload rebuilds the set', () => {
+        const manager = new SubscriptionContractManager('contract-1')
+        manager.__applySubscriptionsData([makeRawSubscription({id: 1n}), makeRawSubscription({id: 2n})])
+        manager.__applySubscriptionsData([makeRawSubscription({id: 3n})])
+
+        expect([...manager.activeSubscriptionIds]).toEqual(['3'])
     })
 })
 

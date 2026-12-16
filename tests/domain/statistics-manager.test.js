@@ -110,6 +110,36 @@ describe('StatisticsManager gateway metrics', () => {
         expect(statisticsManager.getStatistics().dataFetch.gateways).toEqual({configured: 3, answering: 1, signedOnly: false})
     })
 
+    test("a 1.0.7 gateway's webhook token never reaches the metrics log", async () => {
+        const urls = ['https://gw.example.com']
+        makeRequest.mockResolvedValue({
+            data: {
+                errors: {'connect ECONNREFUSED https://hooks.example.com/services/T000/B000/s3cr3t-token': 1},
+                webhooks: {
+                    'hooks.example.com': {
+                        totalCount: 1,
+                        urls: {'/services/T000/B000/s3cr3t-token': {count: 1, avgResponseTime: 12, slowResponseCount: 0, statusCodes: {200: 1}}}
+                    }
+                }
+            }
+        })
+        container.settingsManager = {gateways: {urls, configuredUrls: urls, challenge: 'c', ...keys}}
+        await statisticsManager.__metricsWorker()
+        const [{metrics}] = logger.addMetrics.mock.calls[0]
+        expect(metrics[0].webhooks['hooks.example.com'].urls).toEqual({'*': {count: 1, avgResponseTime: 12, slowResponseCount: 0, statusCodes: {200: 1}}})
+        expect(metrics[0].errorCount).toBe(1)
+        expect(JSON.stringify(logger.addMetrics.mock.calls)).not.toContain('s3cr3t-token')
+    })
+
+    test('an array metrics answer is a failed read: n/a, and no webhook path is logged', async () => {
+        const urls = ['https://gw.example.com']
+        makeRequest.mockResolvedValue({data: [{webhooks: {'hooks.example.com': {urls: {'/services/T000/B000/arr4y-token': {count: 1}}}}}]})
+        container.settingsManager = {gateways: {urls, configuredUrls: urls, challenge: 'c', ...keys}}
+        await statisticsManager.__metricsWorker()
+        expect(logger.addMetrics.mock.calls[0][0].metrics).toEqual(['n/a'])
+        expect(JSON.stringify(logger.addMetrics.mock.calls)).not.toContain('arr4y-token')
+    })
+
     test('gateways are polled one at a time, so the two host lookups the node allows are enough for any number', async () => {
         //asked all at once, the third and later gateways named by a host were refused by the node's own lookup cap
         const urls = [1, 2, 3, 4].map(n => `https://gw${n}.example.com`)

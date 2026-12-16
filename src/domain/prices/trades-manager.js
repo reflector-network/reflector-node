@@ -15,11 +15,16 @@ const {getRetentionHeartbeat} = require('./trades-cache')
 const AssetsMap = require('./assets-map')
 const fetchRecords = require('./fetch-records')
 const {validatePriceSyncItem, getSyncWindow, getMaxSyncTimestamps, maxSyncKeys} = require('./price-sync-validator')
+const {getConfigSyncSources, formatSourceAssetKey} = require('./sync-sources')
+const {countRefusal, retainPeers} = require('../nodes/peer-refusals')
 
 //TODO: implement timestamp manager, to avoid confusion with the timestamps
 
 const cacheSize = 15
 const minute = 60 * 1000
+//a peer is sent the price backfill at most once in this time, and not while its socket holds more than the limit unsent
+const backfillInterval = minute
+const maxBackfillUnsentBytes = 4 * 1024 * 1024
 //outer budget for one connector call. Each connector bounds a single provider request (3 tries of 10 s plus
 //back-off); only reflector-exchanges-connector (2.1.1 and later) also bounds the whole call, at 45 s by default. A
 //connector call may still outlast its own limits, and __loadDataForAssetMap only queues the next tick behind a pending
@@ -292,10 +297,6 @@ function addAssetToMap(assetsMap, source, baseAsset, assets) {
     am.push(assets.filter(a => a !== null)) //can contain null assets, if they are expired
 }
 
-function formatSourceAssetKey(source, baseAsset) {
-    return `${source}_${baseAsset.code}`
-}
-
 /**
  * Writes the fetch record of a price runner tick for the key of an assets map. A load without a tick writes none. Never
  * throws: the store catches its own failures, and this runs on the fetch path
@@ -516,6 +517,15 @@ class TradesManager {
     __trades = new TradesCache()
 
     /**
+     * When a backfill last went to each peer, and when the "too much unsent data" warning was last written for it
+     * @type {Map<string, number>}
+     * @private
+     */
+    __backfillSentAt = new Map()
+
+    __backfillWarnedAt = new Map()
+
+    /**
      * @type {Map<number, Map<string, TimestampSyncItem>>}
      */
     __timestamps = new Map()
@@ -528,12 +538,12 @@ class TradesManager {
      */
     addSyncData(pubkey, tradesData) {
         if (!tradesData || typeof tradesData !== 'object' || Array.isArray(tradesData)) {
-            logger.debug({msg: 'Malformed price sync payload', node: pubkey})
+            countRefusal(pubkey, {frames: 1}, {reason: 'payload is not an object'})
             return
         }
         const entries = Object.entries(tradesData)
         if (entries.length > maxSyncKeys) {
-            logger.debug({msg: 'Price sync payload carries too many keys', node: pubkey, keys: entries.length})
+            countRefusal(pubkey, {frames: 1}, {reason: 'payload carries too many keys'})
             return
         }
         const now = Date.now()
@@ -541,10 +551,19 @@ class TradesManager {
         //SettingsManager.setConfig, after it has assigned the config, so the heartbeat is always there to read
         const priceHeartbeat = getRetentionHeartbeat()
         const localKeys = getLocalKeys()
+        //the pairs of the current config at this moment: a config change changes what the next message is checked against
+        const sources = getConfigSyncSources(container.settingsManager.config)
+        this.__trades.setMinKeyCap(sources.size)
         const maxSyncTimestamps = getMaxSyncTimestamps(priceHeartbeat)
         for (const [key, timestampData] of entries) {
-            if (!timestampData || typeof timestampData !== 'object' || Array.isArray(timestampData))
+            if (!sources.has(key)) {
+                countRefusal(pubkey, {keys: 1}, {reason: 'key is not one the current config makes', key})
                 continue
+            }
+            if (!timestampData || typeof timestampData !== 'object' || Array.isArray(timestampData)) {
+                countRefusal(pubkey, {keys: 1}, {reason: 'key data is not an object', key})
+                continue
+            }
             let timestampEntries = Object.entries(timestampData)
             if (timestampEntries.length > maxSyncTimestamps) {
                 //A sender on a longer heartbeat than ours - a config change adopted at different moments - holds more
@@ -557,17 +576,19 @@ class TradesManager {
                     const timestamp = Number(rawTimestamp)
                     return timestamp >= from && timestamp <= to
                 })
-                logger.debug({msg: 'Price sync timestamps outside the window skipped', node: pubkey, key, skipped: timestampEntries.length - inWindow.length})
+                const skipped = timestampEntries.length - inWindow.length
+                if (skipped > 0)
+                    countRefusal(pubkey, {entries: skipped}, {reason: 'timestamp is outside the window', key})
                 timestampEntries = inWindow
             }
             if (timestampEntries.length > maxSyncTimestamps) {
-                logger.debug({msg: 'Price sync payload carries too many timestamps', node: pubkey, key, timestamps: timestampEntries.length})
+                countRefusal(pubkey, {keys: 1}, {reason: 'key carries too many timestamps', key})
                 continue
             }
             for (const [rawTimestamp, data] of timestampEntries) {
                 try {
                     const normalizedTimestamp = Number(rawTimestamp)
-                    const validated = validatePriceSyncItem(key, normalizedTimestamp, data, now, priceHeartbeat)
+                    const validated = validatePriceSyncItem(key, normalizedTimestamp, data, now, priceHeartbeat, sources)
                     this.__trades.push(
                         pubkey,
                         key,
@@ -582,30 +603,47 @@ class TradesManager {
                     //Only a key this node reads gets a sync entry. An entry resolves early only once the current node
                     //has presented its own data for the key, so nothing ever waits on any other key, and registering
                     //one would let a peer arm a timer per fresh key and minute that its own 32-key cache has already
-                    //dropped. A key a peer gossips before the local config lists it gets its sync entry on
-                    //its first read instead of on arrival, and that entry then credits every node already holding the
-                    //minute. An entry that is already open still records the peer when the key is briefly not read -
-                    //a contract removed and re-added, or a key list that failed to build - or it would wait out its
-                    //deadline; that path never opens an entry or arms a timer.
+                    //dropped. Every item here is for a pair of the current config, so a key that is not in the local
+                    //key list means that list failed to build. The key then gets its sync entry on its first read
+                    //instead of on arrival, and that entry credits every node already holding the minute. An entry
+                    //that is already open still records the peer, or it would wait out its deadline; that path never
+                    //opens an entry or arms a timer.
                     if (localKeys.has(key))
                         this.__getOrAddTimestampSync(key, normalizedTimestamp).add(pubkey)
                     else
                         this.__timestamps.get(normalizedTimestamp)?.get(key)?.add(pubkey)
                 } catch (err) {
-                    logger.debug({msg: 'Rejected sync data', node: pubkey, key, lastTimestamp: rawTimestamp, err: err.message})
+                    countRefusal(pubkey, {entries: 1}, {reason: err.message, key, timestamp: rawTimestamp})
                 }
             }
         }
     }
 
     /**
+     * A peer gets a backfill at most once a minute (wall time, never part of a transaction payload), and none while
+     * the socket to it holds more than maxBackfillUnsentBytes unsent.
      * @param {string} pubKey - public key
-     * @returns {void}
+     * @returns {boolean} false when nothing was sent because of that bound
      */
     sendTradesData(pubKey) {
+        const now = Date.now()
+        const last = this.__backfillSentAt.get(pubKey)
+        if (last !== undefined && now - last < backfillInterval)
+            return false
+        const unsent = nodesManager.getUnsentBytes(pubKey)
+        if (unsent > maxBackfillUnsentBytes) {
+            const warnedAt = this.__backfillWarnedAt.get(pubKey)
+            if (warnedAt === undefined || now - warnedAt >= backfillInterval) {
+                this.__backfillWarnedAt.set(pubKey, now)
+                logger.warn({msg: 'Price backfill skipped: the socket to the peer holds too much unsent data', pubkey: pubKey, unsent})
+            }
+            return false
+        }
+        this.__backfillSentAt.set(pubKey, now)
         //a reconnect backfill holds the whole heartbeat window, so it goes out in frames under the peer cap
         for (const message of getPriceSyncMessages(this.__trades.getAll()))
             nodesManager.sendTo(pubKey, message)
+        return true
     }
 
     /**
@@ -816,6 +854,7 @@ class TradesManager {
      */
     setNodes(nodes) {
         this.__trades.setNodes(nodes)
+        retainPeers(nodes)
     }
 }
 

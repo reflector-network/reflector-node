@@ -140,6 +140,46 @@ describe('WsServer.__onConnect', () => {
         await jest.advanceTimersByTimeAsync(1)
         expect(ws.terminate).toHaveBeenCalled()
     })
+
+    describe('a refused socket has an error listener', () => {
+        test('an unknown pubkey', async () => {
+            const ws = new FakeWs()
+            await server.__onConnect(ws, makeRequest(Keypair.random().publicKey()))
+            expect(() => ws.emit('error', new Error('Socket error'))).not.toThrow()
+        })
+
+        test('a missing pubkey', async () => {
+            const ws = new FakeWs()
+            await server.__onConnect(ws, makeRequest(null))
+            expect(() => ws.emit('error', new Error('Socket error'))).not.toThrow()
+        })
+
+        test('a superseded handshake', () => {
+            const sockets = [new FakeWs(), new FakeWs(), new FakeWs()]
+            for (const ws of sockets)
+                server.__onConnect(ws, makeRequest(PEER))
+            expect(sockets[0].close).toHaveBeenCalledWith(1008, 'Handshake superseded')
+            expect(() => sockets[0].emit('error', new Error('Socket error'))).not.toThrow()
+        })
+
+        test('a garbage handshake signature', async () => {
+            const ws = new FakeWs()
+            const pending = server.__onConnect(ws, makeRequest(PEER))
+            const frame = handshakeFrame(ws)
+            ws.emit('message', JSON.stringify({type: MessageTypes.HANDSHAKE_RESPONSE, responseId: frame.requestId, data: {signature: '00'}}))
+            await pending
+            expect(() => ws.emit('error', new Error('Socket error'))).not.toThrow()
+        })
+
+        test('a client that never answers', async () => {
+            const ws = new FakeWs()
+            const pending = server.__onConnect(ws, makeRequest(PEER))
+            handshakeFrame(ws)
+            await jest.advanceTimersByTimeAsync(constants.handshakeTimeout)
+            await pending
+            expect(() => ws.emit('error', new Error('Socket error'))).not.toThrow()
+        })
+    })
 })
 
 describe('pending handshakes are capped per cluster key, not per address', () => {

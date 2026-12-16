@@ -87,7 +87,7 @@ function normalizeTradeData(data, toString) {
  * @returns {number} estimated bytes
  */
 function estimateItemBytes(assetsMap, trades) {
-    let bytes = itemOverheadBytes
+    let bytes = itemOverheadBytes + stringBytesPerChar * (typeof assetsMap.source === 'string' ? assetsMap.source.length : 0)
     for (const asset of assetsMap.assets)
         bytes += assetOverheadBytes + stringBytesPerChar * (asset?.code?.length || 0)
     for (const row of Array.isArray(trades) ? trades : []) {
@@ -170,6 +170,12 @@ class NodeTradesCache {
     }
 
     /**
+     * The least number of keys the cache may hold: the keys the cluster config makes, when they exceed the usual cap
+     * @type {number}
+     */
+    __minKeyCap = 0
+
+    /**
      * @type {Map<string, Map<number, TradesDataItem>>}
      */
     __trades = new Map()
@@ -247,7 +253,7 @@ class NodeTradesCache {
         //broken by the key string, so a key that stopped receiving data goes before any live one, and the choice
         //depends only on what the cache holds, never on the order the keys arrived in. The key just pushed is a
         //candidate too: a key staler than every key held does not displace one of them.
-        if (this.__trades.size > maxKeysPerNode)
+        if (this.__trades.size > Math.max(maxKeysPerNode, this.__minKeyCap))
             this.__deleteKey(this.__getStalestKey())
 
         this.__enforceByteBudget()
@@ -409,6 +415,19 @@ class Trades {
      */
     __trades = new Map()
 
+    __minKeyCap = 0
+
+    /**
+     * The per-peer key cap is never below the number of keys the current config makes, so a config with more keys than
+     * the usual cap does not evict honest data
+     * @param {number} count - keys the current config makes
+     */
+    setMinKeyCap(count) {
+        this.__minKeyCap = count
+        for (const nodeCache of this.__trades.values())
+            nodeCache.__minKeyCap = count
+    }
+
     /**
      * @param {string} pubkey - node pubkey
      * @param {string} tradesKey - key
@@ -534,7 +553,9 @@ class Trades {
         if (this.__trades.has(pubkey))
             return
         const isCurrentNode = pubkey === container.settingsManager?.appConfig?.publicKey
-        this.__trades.set(pubkey, new NodeTradesCache(pubkey, isCurrentNode ? Infinity : maxPeerCacheBytes))
+        const nodeCache = new NodeTradesCache(pubkey, isCurrentNode ? Infinity : maxPeerCacheBytes)
+        nodeCache.__minKeyCap = this.__minKeyCap
+        this.__trades.set(pubkey, nodeCache)
     }
 }
 

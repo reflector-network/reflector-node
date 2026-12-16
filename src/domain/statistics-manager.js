@@ -5,6 +5,7 @@ const {loggableHost} = require('../utils/requests-helper')
 const {gatewayRequest} = require('../utils/gateway-request')
 const container = require('./container')
 const gatewayModes = require('./gateway-modes')
+const {toLoggedMetrics} = require('./gateway-metrics')
 const fetchRecords = require('./prices/fetch-records')
 
 class ContractStatistics {
@@ -154,12 +155,13 @@ class StatisticsManager {
                     //signed, or with key 1 in the header, by the gateway's mode
                     const response = await gatewayRequest(currentGateway, '/metrics')
                     //a string is what a changed content type gives: it is no metrics answer
-                    if (response.data === null || typeof response.data !== 'object') {
+                    if (response.data === null || typeof response.data !== 'object' || Array.isArray(response.data)) {
                         const error = new Error('Gateway metrics answer is not a JSON object')
                         error.safeMessage = error.message
                         throw error
                     }
-                    metrics[i] = response.data
+                    //webhooks by host and no error texts: an older gateway files a webhook under its path
+                    metrics[i] = toLoggedMetrics(response.data)
                     answering++
                 } catch (e) {
                     metrics[i] = 'n/a'

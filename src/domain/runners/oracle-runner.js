@@ -1,4 +1,4 @@
-const {buildOracleInitTransaction, isTimestampValid, buildOraclePriceUpdateTransaction, getOracleContractState, ContractTypes, normalizeTimestamp, getContractEntries, Asset} = require('@reflector/reflector-shared')
+const {buildOracleInitTransaction, isTimestampValid, buildOraclePriceUpdateTransaction, getOracleContractState, firstAttemptTimeout, ContractTypes, normalizeTimestamp, getContractEntries, Asset} = require('@reflector/reflector-shared')
 const statisticsManager = require('../statistics-manager')
 const container = require('../container')
 const {getPricesForContract} = require('../prices/price-manager')
@@ -8,7 +8,8 @@ const {getAccount} = require('../../utils')
 const {getPriceDiff} = require('../../utils/price-utils')
 const {roundSyncDelay} = require('../sync-delays')
 const RunnerBase = require('./runner-base')
-const {withPreBuildDeadline} = RunnerBase
+const {getRetryTimes} = require('./round-read-retry')
+const {withPreBuildDeadline, tradesDataNotFoundCode} = RunnerBase
 
 const DEFAULT_CACHE_SIZE = 3
 //the contract keeps at most 255 price updates, so the history window is at most 255 timeframes
@@ -97,7 +98,7 @@ class OracleRunner extends RunnerBase {
             && !txExpired
             && activeAssets > 0) {
 
-            const {prices: calculated, trail} = await getPricesForContract(this.contractId, timestamp)
+            const {prices: calculated, trail} = await this.__readPrices(timestamp)
             const prices = await this.__getPricesToUpdate(
                 [...calculated],
                 timestamp,
@@ -150,6 +151,47 @@ class OracleRunner extends RunnerBase {
         )
 
         return true
+    }
+
+    /**
+     * Reads the round's prices. A read that finds no data is repeated on a grid counted from the round's sync, so every
+     * node reads at the same times; a retry that finds data builds in the attempt still open. The read only decides when
+     * to look: the read times are the same on every node, but nodes that read a few seconds apart can price from different
+     * rows, and then they build different transactions and the round does not reach a majority
+     * @param {number} timestamp - the round's timestamp
+     * @returns {Promise<{prices: bigint[], trail: object[]}>} the calculated prices
+     */
+    async __readPrices(timestamp) {
+        try {
+            return await getPricesForContract(this.contractId, timestamp)
+        } catch (firstError) {
+            if (firstError?.code !== tradesDataNotFoundCode)
+                throw firstError
+            const syncTimestamp = timestamp + this.__delay
+            for (const readTime of getRetryTimes(syncTimestamp, this.__roundLength)) {
+                if (readTime < Date.now())
+                    continue
+                await new Promise(resolve => setTimeout(resolve, readTime - Date.now()))
+                if (!this.isRunning)
+                    break
+                try {
+                    const result = await getPricesForContract(this.contractId, timestamp)
+                    logger.info({
+                        msg: 'Trades data found on a later read',
+                        ...this.__contractInfo,
+                        timestamp,
+                        readTime,
+                        attempt: Date.now() < syncTimestamp + firstAttemptTimeout ? 1 : 2
+                    })
+                    return result
+                } catch (e) {
+                    if (e?.code !== tradesDataNotFoundCode)
+                        throw e
+                    logger.debug({msg: 'Trades data not found yet; reading again', ...this.__contractInfo, timestamp, readTime})
+                }
+            }
+            throw firstError
+        }
     }
 
     /**

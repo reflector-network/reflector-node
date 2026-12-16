@@ -8,7 +8,7 @@ const nodes = require('./nodes')
 //Gateway containers for the runner. A node refuses a gateway at a private or reserved address, so the containers
 //sit on a Docker network whose addresses are neither. They can be reached from the node containers, which run on
 //the host network, and not from the machine the runner itself runs on.
-const images = {old: 'reflectornet/reflector-gateway:v1.0.7', new: 'reflector-gateway-e2e:1.2.0'}
+const images = {old: 'reflectornet/reflector-gateway:v1.0.7', new: 'reflector-gateway-e2e:1.2.1'}
 //the label in front of the challenge that the second key of a node is made from
 const signingLabel = 'gateway-signing:'
 
@@ -64,13 +64,15 @@ function bindSet(set) {
 
     /**
      * @param {{n: number, image: string, key: string}} spec - gateway number, image and the key it holds; an empty key
-     * starts a gateway that checks nothing
+     * starts a gateway that checks nothing. The old image reads its key from GATEWAY_VALIDATION_KEY, every other image
+     * from GATEWAY_SIGNING_KEY.
      * @returns {string[]} docker arguments that start the gateway
      */
     function runArgs({n, image, key}) {
+        const setting = image === images.old ? 'GATEWAY_VALIDATION_KEY' : 'GATEWAY_SIGNING_KEY'
         return [
             'run', '-d', '--network', set.network.name, '--ip', gatewayAddress(n), '--name', containerName(n),
-            '-e', `GATEWAY_VALIDATION_KEY=${key}`, image
+            '-e', `${setting}=${key}`, image
         ]
     }
 

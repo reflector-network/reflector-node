@@ -17,7 +17,7 @@ const plainImage = 'node:24-alpine3.23'
 const checksDir = path.join(__dirname, 'gateway-checks')
 const dashboardScript = path.resolve(__dirname, '..', '..', '..', 'admin-dashboard', 'views', 'gateway', 'gateway-script.mjs')
 
-const newVersion = '1.2.0'
+const newVersion = '1.2.1'
 const largestJson = 1048576
 const sinkNumber = 6
 const outdated = 'Gateway is outdated: create it again with the current script of the admin dashboard'
@@ -57,7 +57,7 @@ async function main() {
         throw new Error(`No node home under ${env.clusterDir}`)
     const keys = gateways.nodeKeys(firstNode.index)
     const variables = {GW_KEY1: keys.validationKey, GW_KEY2: keys.signingKey}
-    //A a new gateway; B a 1.2.0 gateway started with the old key; C an old gateway started with an empty key; D an old gateway
+    //A a new gateway; B a new gateway started with key 1; C an old gateway started with an empty key; D an old gateway
     const kinds = [
         {n: 0, image: gateways.images.new, key: keys.signingKey},
         {n: 1, image: gateways.images.new, key: keys.validationKey},
@@ -76,7 +76,7 @@ async function main() {
             await gateways.start(kind)
         await gateways.waitReady(kinds.map(kind => kind.n))
 
-        //the new gateway image has to be the 1.2.0 build, or the checks below prove nothing
+        //the new gateway image has to be the 1.2.1 build, or the checks below prove nothing
         const asked = await runInside(nodeImage, 'node-side.js', {...variables, GW_PHASE: 'version', GW_URLS: JSON.stringify([a])})
         check(`new gateway: its signed answer to / names version ${newVersion}`, asked.version === newVersion, asked.version || asked.reason)
         if (asked.version !== newVersion)
@@ -101,7 +101,7 @@ async function main() {
             read && sent.status === 200 && String(sent.contentType || '').split(';')[0].trim() === 'application/octet-stream' && sent.json === false && sent.firstByte === 1,
             `read ${read ? 'with a numeric totalCount' : node.metrics[a].reason || 'without a numeric totalCount'}; sent ${sent.status} ${sent.contentType || 'no content type'}, ${sent.bytes} bytes`)
         check('node: a new gateway refuses the key in a header, whichever key', node.plain.key1 === 407 && node.plain.key2 === 407, `${node.plain.key1}, ${node.plain.key2}`)
-        check('node: a 1.2.0 gateway started with the old key is refused and warned about', node.modes[b] === 'signed' && !node.metrics[b].answered && warned(b, refusesBoth), node.metrics[b].reason)
+        check('node: a new gateway started with key 1 is refused and warned about', node.modes[b] === 'signed' && !node.metrics[b].answered && warned(b, refusesBoth), node.metrics[b].reason)
         check('node: an old gateway gets the key, answers and is named as outdated', node.modes[d] === 'key' && node.metrics[d].answered && warned(d, outdated),
             node.lines.filter(line => line.host === new URL(d).host).map(line => `${line.msg.slice(0, 19)} ${line.mode || line.version || ''}`).join('; '))
         //an old gateway started with an empty key checks nothing: it answers a request without any key, and its answer to
@@ -134,15 +134,17 @@ async function main() {
         const status = (set, url) => orchestrator[set][url]?.status
         const error = (set, url) => orchestrator[set][url]?.error || ''
         check('orchestrator: a new gateway is healthy', status('notAdding', a) === 'healthy' && !error('notAdding', a), `${status('notAdding', a)} ${error('notAdding', a)}`)
-        check('orchestrator: a 1.2.0 gateway started with the old key refuses both keys', status('notAdding', b) === 'unreachable' && error('notAdding', b).startsWith('Gateway refused both keys'), error('notAdding', b))
+        check('orchestrator: a new gateway started with key 1 refuses both keys', status('notAdding', b) === 'unreachable' && error('notAdding', b).startsWith('Gateway refused both keys'), error('notAdding', b))
         check('orchestrator: an old gateway is outdated and told to be created again', status('notAdding', d) === 'outdated' && error('notAdding', d).includes('Create it again with the current script'), error('notAdding', d))
         check('orchestrator: its check tells the new gateway from the old one by kind', orchestrator.notAdding[a]?.kind === 'new' && orchestrator.notAdding[d]?.kind === 'old',
             `${orchestrator.notAdding[a]?.kind}, ${orchestrator.notAdding[d]?.kind}`)
         check('orchestrator: only a new gateway may be added', status('adding', a) === 'healthy'
             && [b, c, d].every(url => status('adding', url) === 'unreachable' && error('adding', url).startsWith('Gateway did not take a signed request')),
         [b, c, d].map(url => status('adding', url)).join(', '))
-        check('orchestrator: for the released dashboard an old gateway keeps working and the advice is to update first',
-            status('keyOnly', d) === 'outdated' && error('keyOnly', d).includes('keeps working') && status('keyOnly', a) !== 'healthy' && status('keyOnly', b) !== 'healthy', error('keyOnly', d))
+        check('orchestrator: a check without key 2 is refused for every gateway',
+            [a, b, c, d].every(url => status('keyOnly', url) === 'unreachable'
+                && error('keyOnly', url) === 'signingKey is required. Load the current admin dashboard to check gateways.'),
+            [a, b, c, d].map(url => `${status('keyOnly', url)} ${error('keyOnly', url)}`).join('; '))
 
         //a gateway started with the line the admin dashboard prints
         const {formatCloudInit, gatewayImage} = await import(pathToFileURL(dashboardScript).href)

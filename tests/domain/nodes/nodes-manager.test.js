@@ -171,3 +171,42 @@ describe('NodesManager.addConnection', () => {
         expect(newcomer.close).toHaveBeenCalledWith(1008, 'Unauthorized', true)
     })
 })
+
+describe('unsent bytes of a peer', () => {
+    beforeEach(() => {
+        nodesManager.__nodes.clear()
+    })
+
+    test('Node.getUnsentBytes reads the bufferedAmount of the requested channel', () => {
+        const node = new Node('peer-A')
+        node.assignOutgoingWebSocket({...makeFakeChannel(), bufferedAmount: 1234})
+        node.__incommingChannel = {...makeFakeChannel(), bufferedAmount: 99} //assigned directly: assign... starts a state timer
+
+        expect(node.getUnsentBytes(ChannelTypes.OUTGOING)).toBe(1234)
+        expect(node.getUnsentBytes(ChannelTypes.INCOMING)).toBe(99)
+    })
+
+    test('Node.getUnsentBytes is 0 without a channel', () => {
+        expect(new Node('peer-A').getUnsentBytes(ChannelTypes.OUTGOING)).toBe(0)
+    })
+
+    test('NodesManager.getUnsentBytes reads the outgoing channel only', () => {
+        const node = new Node('peer-A')
+        node.assignOutgoingWebSocket({...makeFakeChannel(), bufferedAmount: 500})
+        node.__incommingChannel = {...makeFakeChannel(), bufferedAmount: 7}
+        nodesManager.__nodes.set('peer-A', node)
+
+        expect(nodesManager.getUnsentBytes('peer-A')).toBe(500)
+    })
+
+    test('NodesManager.getUnsentBytes is 0 for an unknown peer, a peer without an outgoing channel and a channel without a socket', () => {
+        nodesManager.__nodes.set('peer-B', new Node('peer-B'))
+        const noSocket = new Node('peer-C')
+        noSocket.assignOutgoingWebSocket(makeFakeChannel()) //no bufferedAmount, as a channel with no socket gives
+        nodesManager.__nodes.set('peer-C', noSocket)
+
+        expect(nodesManager.getUnsentBytes('peer-unknown')).toBe(0)
+        expect(nodesManager.getUnsentBytes('peer-B')).toBe(0)
+        expect(nodesManager.getUnsentBytes('peer-C')).toBe(0)
+    })
+})

@@ -343,3 +343,111 @@ describe('a valid-symbols.json left in the home directory', () => {
         expect(logger.warn).not.toHaveBeenCalledWith(leftoverWarning)
     })
 })
+
+describe('setConfig takes a config in full or not at all', () => {
+    const runnerManager = require('../../src/domain/runners/runner-manager')
+    const nodesManager = require('../../src/domain/nodes/nodes-manager')
+    const statisticsManager = require('../../src/domain/statistics-manager')
+    const switchMocks = [
+        runnerManager.setContracts, nodesManager.setNodes, statisticsManager.setContractIds, container.tradesManager.setNodes
+    ]
+    const hashA = new Config(rawConfig(1)).getHash()
+    const hashB = new Config(rawConfig(2)).getHash()
+
+    /**
+     * @returns {Promise<SettingsManager>} a manager booted on config A, with every mock cleared after the boot
+     */
+    async function bootOnA() {
+        storeCurrent(1)
+        const manager = new SettingsManager()
+        await manager.init()
+        for (const mock of [...switchMocks, runnerManager.start, nonceManager.setNonce])
+            mock.mockClear()
+        return manager
+    }
+
+    test('a failing write of .config.json keeps the old config, changes no runner, peer or trades list, and stores no nonce', async () => {
+        const manager = await bootOnA()
+        const realOpen = fs.openSync
+        let failed = false
+        const open = jest.spyOn(fs, 'openSync').mockImplementation((target, ...rest) => {
+            if (!failed && path.basename(String(target)).startsWith('.config.json.')) {
+                failed = true
+                throw Object.assign(new Error('ENOSPC: no space left on device'), {code: 'ENOSPC'})
+            }
+            return realOpen(target, ...rest)
+        })
+        try {
+            await expect(manager.setConfig(new Config(rawConfig(2)), 5_000)).rejects.toThrow('ENOSPC')
+
+            expect(manager.config.getHash()).toBe(hashA)
+            for (const mock of [...switchMocks, runnerManager.start, nonceManager.setNonce])
+                expect(mock).not.toHaveBeenCalled()
+
+            await manager.setConfig(new Config(rawConfig(2)), 5_000)
+            expect(manager.config.getHash()).toBe(hashB)
+        } finally {
+            open.mockRestore()
+        }
+    })
+
+    test('a normal adoption writes the file, then the nonce, and reports the new hash only once every part is set', async () => {
+        const manager = await bootOnA()
+        const order = []
+        const seen = {}
+        const record = (name, mock) => mock.mockImplementationOnce(() => {
+            order.push(name)
+            seen[name] = manager.config?.getHash()
+        })
+        record('setContracts', runnerManager.setContracts)
+        record('setNodes', nodesManager.setNodes)
+        record('setContractIds', statisticsManager.setContractIds)
+        record('tradesSetNodes', container.tradesManager.setNodes)
+        record('start', runnerManager.start)
+        nonceManager.setNonce.mockImplementationOnce(() => order.push('nonce'))
+        const realRename = fs.renameSync
+        const rename = jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+            realRename(from, to)
+            if (path.basename(to) === '.config.json')
+                order.push('file')
+        })
+        try {
+            await manager.setConfig(new Config(rawConfig(2)), 5_000)
+        } finally {
+            rename.mockRestore()
+        }
+
+        expect(order).toEqual(['file', 'nonce', 'setContracts', 'setNodes', 'setContractIds', 'tradesSetNodes', 'start'])
+        for (const name of ['setContracts', 'setNodes', 'setContractIds', 'tradesSetNodes'])
+            expect(seen[name]).toBe(hashA)
+        expect(seen.start).toBe(hashB)
+        expect(manager.config.getHash()).toBe(hashB)
+    })
+
+    test('a throw in the switch step keeps the old hash reported and logs an error', async () => {
+        const manager = await bootOnA()
+        runnerManager.start.mockImplementationOnce(() => {
+            throw new Error('start failed')
+        })
+
+        await expect(manager.setConfig(new Config(rawConfig(2)), 1)).rejects.toThrow('start failed')
+
+        expect(manager.config.getHash()).toBe(hashA)
+        expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+            msg: 'Failed to switch to the new cluster config; the node keeps the previous config hash',
+            hash: hashB
+        }))
+        expect(JSON.parse(fs.readFileSync(file('.config.json'), 'utf8')).decimals).toBe(2)
+    })
+
+    test('at boot nothing is written and no nonce is stored', async () => {
+        storeCurrent(1)
+        const before = fs.statSync(file('.config.json')).mtimeMs
+        nonceManager.setNonce.mockClear()
+
+        await new SettingsManager().init()
+
+        expect(nonceManager.setNonce).not.toHaveBeenCalled()
+        expect(fs.statSync(file('.config.json')).mtimeMs).toBe(before)
+    })
+})

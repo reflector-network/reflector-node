@@ -36,6 +36,14 @@ class NodesManager {
         await Promise.allSettled(broadcasted)
     }
 
+    /**
+     * @param {string} pubkey - the peer
+     * @returns {number} bytes the outgoing socket to the peer holds unsent
+     */
+    getUnsentBytes(pubkey) {
+        return this.__nodes.get(pubkey)?.getUnsentBytes(ChannelTypes.OUTGOING) ?? 0
+    }
+
     async sendTo(pubkey, message) {
         const node = this.__nodes.get(pubkey)
         if (!node)

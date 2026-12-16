@@ -45,6 +45,31 @@ describe('HandlersManager', () => {
         expect(handler.handle).not.toHaveBeenCalled()
     })
 
+    test('names a numeric message type in each of the three errors', async () => {
+        const unsupported = {type: 12345}
+        await expect(manager.handle({isValidated: true, type: ChannelTypes.INCOMING}, unsupported))
+            .rejects.toThrow('Message type 12345 is not supported')
+        manager.handlers[12345] = {allowAnonymous: false, allowedChannelTypes: [ChannelTypes.INCOMING], handle: jest.fn()}
+        await expect(manager.handle({isValidated: false, type: ChannelTypes.INCOMING}, unsupported))
+            .rejects.toThrow('Message type 12345 is not allowed for anonymous channel')
+        await expect(manager.handle({isValidated: true, type: ChannelTypes.ORCHESTRATOR}, unsupported))
+            .rejects.toThrow('Message type 12345 is not supported for channel')
+    })
+
+    test.each([['a long string', '9'.repeat(1000)], ['an object', {}]])('does not put %s into an error', async (name, type) => {
+        manager.handlers = {}
+        let error = await manager.handle({isValidated: true, type: ChannelTypes.INCOMING}, {type}).catch(e => e)
+        expect(error.message).toBe('A message of an unknown type is not supported')
+        manager.handlers = {}
+        const typed = {allowAnonymous: false, allowedChannelTypes: [ChannelTypes.INCOMING], handle: jest.fn()}
+        Object.defineProperty(manager.handlers, String(type), {value: typed})
+        error = await manager.handle({isValidated: false, type: ChannelTypes.INCOMING}, {type}).catch(e => e)
+        expect(error.message).toBe('A message of an unknown type is not allowed for anonymous channel')
+        error = await manager.handle({isValidated: true, type: ChannelTypes.ORCHESTRATOR}, {type}).catch(e => e)
+        expect(error.message).toBe('A message of an unknown type is not supported for channel ' + ChannelTypes.ORCHESTRATOR)
+        expect(error.message).not.toMatch(/\d{10}/)
+    })
+
     test('delegates to handler.handle and returns its result', async () => {
         const channel = {isValidated: true, type: ChannelTypes.INCOMING}
         const message = {type: MessageTypes.HANDSHAKE_RESPONSE}

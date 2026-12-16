@@ -38,13 +38,17 @@ describe('gateways', () => {
     test('a gateway container runs on the test network at its own address with its key', () => {
         expect(gateways.runArgs({n: 3, image: gateways.images.new, key: 'abc'})).toEqual([
             'run', '-d', '--network', 'reflector-e2e-gw', '--ip', '203.0.114.13', '--name', 'reflector-e2e-gw-3',
-            '-e', 'GATEWAY_VALIDATION_KEY=abc', 'reflector-gateway-e2e:1.2.0'
+            '-e', 'GATEWAY_SIGNING_KEY=abc', 'reflector-gateway-e2e:1.2.1'
+        ])
+        expect(gateways.runArgs({n: 3, image: gateways.images.old, key: 'abc'})).toEqual([
+            'run', '-d', '--network', 'reflector-e2e-gw', '--ip', '203.0.114.13', '--name', 'reflector-e2e-gw-3',
+            '-e', 'GATEWAY_VALIDATION_KEY=abc', 'reflectornet/reflector-gateway:v1.0.7'
         ])
         expect(gateways.gatewayUrl(3)).toBe('http://203.0.114.13:8080')
         expect(gateways.containerName(3)).toBe('reflector-e2e-gw-3')
         expect(gateways.images.old).toBe('reflectornet/reflector-gateway:v1.0.7')
         expect(gateways.network).toEqual({name: 'reflector-e2e-gw', subnet: '203.0.114.0/24'})
-        expect(gateways.images.new).toBe('reflector-gateway-e2e:1.2.0')
+        expect(gateways.images.new).toBe('reflector-gateway-e2e:1.2.1')
     })
 
     test('the gateway lists of a node carry the signedOnly flag, false unless asked, and nothing else', () => {
@@ -75,7 +79,7 @@ describe('gateways', () => {
             expect(checks().gatewayUrl(4)).toBe('http://203.0.115.14:8080')
             expect(checks().runArgs({n: 4, image: 'img', key: 'k'})).toEqual([
                 'run', '-d', '--network', 'reflector-e2e-gwcheck', '--ip', '203.0.115.14', '--name', 'reflector-e2e-gwcheck-4',
-                '-e', 'GATEWAY_VALIDATION_KEY=k', 'img'
+                '-e', 'GATEWAY_SIGNING_KEY=k', 'img'
             ])
             expect(checks().images).toEqual(gateways.images)
         })

@@ -3,6 +3,7 @@ const ChannelTypes = require('../channels/channel-types')
 const container = require('../../domain/container')
 const nonceManager = require('../nonce-manager')
 const BaseHandler = require('./base-handler')
+const {parseRouteBinding} = require('./control-message-auth')
 
 function validateMessage(message, getDataFn) {
     if (!message.data)
@@ -34,9 +35,11 @@ class GatewaysGetHandler extends BaseHandler {
     handle(_, message) {
         const getDataFn = () => {
             const {signature, data} = message.data
-            const split = data.payload.split('?')
-            const uri = new URLSearchParams(split.length > 1 ? split[1] : data.payload)
-            const nonce = parseInt(uri.get('nonce'), 10)
+            //the orchestrator signs the route path without its leading slash, then ?, then the sorted query
+            const {path, params} = parseRouteBinding(data.payload)
+            if (path !== 'gateways')
+                throw new Error('Signed request was made for another route')
+            const nonce = parseInt(params.get('nonce'), 10)
             return {signature, nonce, data: data.payload}
         }
         validateMessage(message, getDataFn)

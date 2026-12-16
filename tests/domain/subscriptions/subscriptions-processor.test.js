@@ -43,6 +43,10 @@ describe('SubscriptionProcessor', () => {
             processLastEvents: jest.fn().mockResolvedValue(),
             ensureWebhooksDecrypted: jest.fn().mockResolvedValue(),
             subscriptions: [],
+            //the ids of the subscriptions active in the contract: here, those of the list the test gives
+            get activeSubscriptionIds() {
+                return new Set(this.subscriptions.filter(s => s.status === 0).map(s => String(s.id)))
+            },
             lastSyncData: {
                 getSyncDataCopy: jest.fn().mockReturnValue({})
             }
@@ -476,5 +480,103 @@ describe('SubscriptionProcessor', () => {
             expect(getPricesForPair).toHaveBeenCalledTimes(3) //no price is asked for a subscription that is not served
             expect(waiting.webhook).toEqual([{url: 'https://hook.example'}])
         })
+    })
+})
+describe('the sync map keeps the entries of active subscriptions only', () => {
+    const SubscriptionsSyncData = require('../../../src/domain/subscriptions/subscriptions-sync-data')
+    const RealSyncData = jest.requireActual('../../../src/domain/subscriptions/subscriptions-sync-data')
+    const contractId = 'test-contract'
+    const timestamp = 1_700_000_000_000
+    const entry = {lastNotification: timestamp, lastPrice: '1000'}
+
+    function served(id, source = 'src') {
+        return {
+            id,
+            base: {source, asset: new Asset(2, 'BTC')},
+            quote: {source, asset: new Asset(2, 'USD')},
+            heartbeat: 10,
+            threshold: 100000,
+            lastCharge: timestamp,
+            webhook: [],
+            status: 0
+        }
+    }
+
+    /**
+     * @param {object} agreed - the agreed map the node holds
+     * @param {string[]} activeIds - ids the contract has active
+     * @param {object[]} subscriptions - the subscriptions the node itself lists
+     * @returns {object} a manager as the processor reads it
+     */
+    function manager(agreed, activeIds, subscriptions) {
+        return {
+            processLastEvents: jest.fn().mockResolvedValue(),
+            ensureWebhooksDecrypted: jest.fn().mockResolvedValue(),
+            subscriptions,
+            activeSubscriptionIds: new Set(activeIds),
+            lastSyncData: {getSyncDataCopy: jest.fn(() => ({...agreed}))}
+        }
+    }
+
+    /**
+     * @param {object} mock - manager the processor reads
+     * @returns {Promise<object>} the map the node's next item holds
+     */
+    async function nextMap(mock) {
+        SubscriptionsSyncData.mockClear()
+        await new SubscriptionProcessor(contractId, mock).getSubscriptionActions(timestamp)
+        return SubscriptionsSyncData.mock.calls.at(-1)[0].syncData
+    }
+
+    beforeEach(() => {
+        container.settingsManager.config = servingConfig(['BTC'])
+        getPricesForPair.mockReset()
+        getPricesForPair.mockResolvedValue({price: 1000n, decimals: 7})
+    })
+
+    it('cancelled and suspended entries are gone from the next item; an active subscription that is not served keeps its entry', async () => {
+        //1 is active and served, 2 is active but its source has no oracle in the config, 3 and 4 are cancelled or suspended
+        const unserved = served(2n, 'other')
+        const map = await nextMap(manager({1: entry, 2: entry, 3: entry, 4: entry}, ['1', '2'], [served(1n), unserved]))
+        expect(Object.keys(map).sort()).toEqual(['1', '2'])
+    })
+
+    it('1. an agreed map with 10 cancelled entries and 5 active gives an item of 5 entries', async () => {
+        const agreed = {}
+        for (let i = 1; i <= 15; i++)
+            agreed[i] = entry
+        const active = [1, 2, 3, 4, 5]
+        const map = await nextMap(manager(agreed, active.map(String), active.map(id => served(BigInt(id)))))
+        expect(Object.keys(map)).toHaveLength(5)
+    })
+
+    it('2. two nodes that differ only in their data sources sign the same item', async () => {
+        const forex = served(2n, 'forex')
+        const agreed = {1: entry, 2: entry, 3: entry}
+        //the config serves the forex subscription too; it is not due, its entry holds the current price
+        const forexOracle = {contractId: 'fx', type: 'oracle', dataSource: 'forex', baseAsset: new Asset(2, 'USD'), assets: [new Asset(2, 'BTC')]}
+        container.settingsManager.config.contracts.set('fx', forexOracle)
+        //the node with a forex provider lists both subscriptions, the one without lists only the first; both read the
+        //same events, so both have the same ids active
+        const withProvider = await nextMap(manager(agreed, ['1', '2'], [served(1n), forex]))
+        const withoutProvider = await nextMap(manager(agreed, ['1', '2'], [served(1n)]))
+        const hash = async syncData => {
+            const item = new RealSyncData({syncData, timestamp})
+            await item.calculateHash()
+            return item.hashBase64
+        }
+        expect(await hash(withProvider)).toBe(await hash(withoutProvider))
+        expect(Object.keys(withProvider).sort()).toEqual(['1', '2'])
+    })
+
+    it('a suspended subscription brought back by a deposit has no entry', async () => {
+        //suspended: the tick drops its entry
+        const whileSuspended = await nextMap(manager({1: entry, 5: entry}, ['1'], [served(1n)]))
+        expect(Object.keys(whileSuspended)).toEqual(['1'])
+        //brought back: it starts over, so its first notification has no previous price
+        const back = manager(whileSuspended, ['1', '5'], [served(1n), served(5n)])
+        const {events} = await new SubscriptionProcessor(contractId, back).getSubscriptionActions(timestamp)
+        const first = events.find(event => event.id === 5n)
+        expect(first.update.prevPrice).toBe('0')
     })
 })

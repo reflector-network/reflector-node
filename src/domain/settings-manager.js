@@ -411,24 +411,47 @@ class SettingsManager {
      * @param {boolean} [save] - save config to file
      */
     async setConfig(config, nonce, save = true) {
-        //setPendingConfig reaches the same check through buildUpdates, but a current config adopted directly - the
-        //normal path for a node that was offline across an update - gets the same continuity check
+        //1. check and prepare, changing nothing. setPendingConfig reaches the same continuity check through buildUpdates,
+        //but a current config adopted directly - the normal path for a node that was offline across an update - gets it too
         if (this.config && !isAllowedValidatorsUpdate([...this.config.nodes.keys()], [...config.nodes.keys()]))
             throw new Error('Validators update is not allowed: a majority of the current node set must remain')
-        this.config = config
         if (!config.clusterSecret)
             logger.warn('RSA key is not defined')
-        this.clusterSecretObject = config.clusterSecret ? await importRSAKey(Buffer.from(config.clusterSecret, 'base64')) : null
-        const contracts = new Map([...config.contracts.values()].map(c => ([c.contractId, c.type])))
-        runnerManager.setContracts(contracts)
-        nodesManager.setNodes(config.nodes)
-        statisticsManager.setContractIds([...config.contracts.keys()])
-        container.tradesManager.setNodes([...config.nodes.keys()])
-        runnerManager.start()
-        if (nonce) //set nonce on config update
-            nonceManager.setNonce(nonceManager.nonceTypes.CONFIG, nonce)
-        if (save)
+        const clusterSecretObject = config.clusterSecret ? await importRSAKey(Buffer.from(config.clusterSecret, 'base64')) : null
+        //2. save: a failed write leaves the node on the config it runs, and the same config is taken when it arrives again
+        if (save) {
             writeFileAtomic(clusterConfigPath, JSON.stringify(config.toPlainObject(), null, 2))
+            if (nonce) //set nonce on config update
+                nonceManager.setNonce(nonceManager.nonceTypes.CONFIG, nonce)
+        }
+        //3. switch in memory, with no await
+        this.__switchConfig(config, clusterSecretObject)
+    }
+
+    /**
+     * Sets every part of the node to the new config. The config the node reports is set just before the runners start,
+     * because a runner reads the timeframe of its contract from it. A failure puts the previous config back; the parts
+     * already set are not undone.
+     * @param {Config} config - config
+     * @param {CryptoKey|null} clusterSecretObject - imported cluster key
+     * @private
+     */
+    __switchConfig(config, clusterSecretObject) {
+        const previous = this.config
+        try {
+            const contracts = new Map([...config.contracts.values()].map(c => ([c.contractId, c.type])))
+            runnerManager.setContracts(contracts)
+            nodesManager.setNodes(config.nodes)
+            statisticsManager.setContractIds([...config.contracts.keys()])
+            container.tradesManager.setNodes([...config.nodes.keys()])
+            this.clusterSecretObject = clusterSecretObject
+            this.config = config
+            runnerManager.start()
+        } catch (err) {
+            this.config = previous
+            logger.error({err, msg: 'Failed to switch to the new cluster config; the node keeps the previous config hash', hash: config.getHash()})
+            throw err
+        }
     }
 
     /**

@@ -19,6 +19,14 @@ const LogTokenHandler = require('./log-token-handler')
  * @typedef {import('../channels/channel-base')} ChannelBase
  */
 
+/**
+ * @param {any} type - message type as a peer sent it
+ * @returns {string} the type for an error text; only a number is named, as any other value is text the peer chose
+ */
+function describeMessageType(type) {
+    return typeof type === 'number' ? `Message type ${type}` : 'A message of an unknown type'
+}
+
 class HandlersManager {
 
     constructor() {
@@ -46,11 +54,11 @@ class HandlersManager {
     async handle(channel, message) {
         const handler = this.handlers[message.type]
         if (!handler)
-            throw new Error(`Message type ${message.type} is not supported`)
+            throw new Error(`${describeMessageType(message.type)} is not supported`)
         if (!handler.allowAnonymous && !channel.isValidated)
-            throw new Error(`Message type ${message.type} is not allowed for anonymous channel`)
+            throw new Error(`${describeMessageType(message.type)} is not allowed for anonymous channel`)
         if (!handler.allowedChannelTypes.includes(channel.type))
-            throw new Error(`Message type ${message.type} is not supported for channel ${channel.type}`)
+            throw new Error(`${describeMessageType(message.type)} is not supported for channel ${channel.type}`)
         return await runWithContext(async() => {
             logger.trace({msg: 'Start handle message', msgType: MessageTypes.getName(message.type), msgChannel: ChannelTypes.getName(channel.type), msgSender: channel.pubkey || undefined})
             const data = await handler.handle(channel, message)

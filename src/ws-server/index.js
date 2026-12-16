@@ -104,6 +104,8 @@ class WsServer {
         const remoteAddress = req.socket?.remoteAddress || 'unknown'
         let pending = null
         let pubkey = null
+        //the error listener comes first; ws closes the socket after an error
+        ws.on('error', err => logger.debug({msg: 'Socket error', remoteAddress, err: err.message}))
         try {
             pubkey = req.headers.pubkey
             if (!pubkey || !StrKey.isValidEd25519PublicKey(pubkey) || !nodesManager.hasNode(pubkey))

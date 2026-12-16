@@ -132,7 +132,10 @@ const rejectedBuildCheckTimeoutMessage = 'Rejected build check timed out.'
 //on three dead urls - longer than the shortest transaction envelope (60 s from syncTimestamp). Ruling 6
 //Sizing: the shortest oracle timeframe is 60 s (OracleConfig: a whole number of minutes), and an oracle worker has
 //one timeframe, at least 60 s, from its start to the end of attempt 2. Pre-build reads (20 s), the price-history load
-//(20 s, the same budget) and the build (15 s) take at most 20 + 20 + 15 = 55 s of it. With a hung first rpc url the
+//(20 s, the same budget) and the build (15 s) take at most 20 + 20 + 15 = 55 s of it. A price read that found no data
+//is repeated until 15 s before the end of the last attempt (sync + 45 s for a 60 s round, round-read-retry.js), so a round that finds its data on the last
+//read still has to load the history and build after that; the build deadline never passes the attempt's maxTime, and a
+//round that runs out of time ends as a skipped round. With a hung first rpc url the
 //node abstains for the first tick rather than failing over within it: every request of that tick pays the 15 s
 //per-request deadline on the hung url first, and three pre-build requests (45 s) cannot fit in 20 s. Each rpc helper
 //(this node's makeServerRequest, and the one reflector-shared's reads and simulations share) then remembers the url

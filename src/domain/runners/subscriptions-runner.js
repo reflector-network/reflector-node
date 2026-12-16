@@ -19,6 +19,7 @@ const statisticsManager = require('../statistics-manager')
 const nodesManager = require('../nodes/nodes-manager')
 const MessageTypes = require('../../ws-server/handlers/message-types')
 const SubscriptionProcessor = require('../subscriptions/subscriptions-processor')
+const {checkSyncMessage} = require('../subscriptions/sync-message-size')
 const {roundSyncDelay} = require('../sync-delays')
 const RunnerBase = require('./runner-base')
 const {withPreBuildDeadline} = RunnerBase
@@ -43,6 +44,8 @@ async function __broadcastSyncData(contractId, data) {
             ...plainObject
         }
     }
+    if (!checkSyncMessage(contractId, message))
+        return
     await nodesManager.broadcast(message)
     logger.debug({msg: 'Sync data broadcasted', contract: contractId, hash: data.hashBase64})
 }
@@ -164,8 +167,9 @@ class SubscriptionsRunner extends RunnerBase {
         const actions = await this.__subscriptionsProcessor.getSubscriptionActions( //get actions for the completed timeframe
             timestamp,
             //the event reads of a normal tick get their own pre-build budget; they write the subscriptions manager only
-            //after it resolves, so a read abandoned here cannot change the manager when it answers late. A full
-            //reload is exempt from it, and the tick that makes one builds nothing (N-1)
+            //after it resolves, so a read abandoned here does not change the manager when it answers late: the manager
+            //keeps the result, and the next tick that asks for the same start ledger applies it. A full reload is
+            //exempt from the budget, and the tick that makes one builds nothing (N-1)
             reads => withPreBuildDeadline(reads, subscriptionEventsTimeoutMessage)
         )
         if (!actions) {
@@ -232,6 +236,27 @@ class SubscriptionsRunner extends RunnerBase {
             await this.__buildAndSubmitTransaction(updateTxBuilder, sourceAccount, baseFee, chargeTimestamp, 0)
         }
         return true
+    }
+
+    /**
+     * Sends the last processed sync data to one peer only.
+     * @param {string} pubkey - the peer
+     * @returns {void}
+     */
+    sendSyncDataTo(pubkey) {
+        const lastSyncData = getManager(this.contractId).lastSyncData
+        if (!lastSyncData)
+            return
+        const message = {
+            type: MessageTypes.SYNC,
+            data: {
+                type: ContractTypes.SUBSCRIPTIONS,
+                contractId: this.contractId,
+                ...lastSyncData.toPlainObject()
+            }
+        }
+        if (checkSyncMessage(this.contractId, message))
+            nodesManager.sendTo(pubkey, message)
     }
 
     async broadcastSyncData() {

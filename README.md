@@ -194,6 +194,14 @@ A gateway of version 1.2.0 or later is a new gateway. You create it with the scr
 signed requests only. A gateway before 1.2.0 is an old gateway: it checks a token that the node sends in the
 `x-gateway-validation` header, and takes neither signed requests nor encrypted webhook batches.
 
+A gateway from 1.2.1 on reads its key from `GATEWAY_SIGNING_KEY` (`gatewaySigningKey` in its `app.config.json`). It
+refuses to start while `GATEWAY_VALIDATION_KEY` (`gatewayValidationKey`) is set.
+A gateway made with 1.2.0 that the node uses in signed mode (its `Gateway mode` line says
+`signed`) holds the signing key: start it again on the 1.2.1 image with `GATEWAY_SIGNING_KEY` in place of
+`GATEWAY_VALIDATION_KEY`, with the same value. A gateway made with 1.2.0 that the node reports as refusing both keys was
+started with the old key: create it again with the dashboard's script. A gateway made before 1.2.0 is created again with
+the dashboard's script.
+
 - The node makes two keys from the `challenge` in `gateways.json`. The first is the token for gateways before
   1.2.0. The second is held only by gateways from 1.2.0 on: the node signs requests with it, and the keys for webhook
   batches and metrics answers are made from it. The node never sends the second key to anyone.
@@ -267,6 +275,8 @@ To replace an old gateway:
 2. On the gateway's server, remove the container.
 3. Run the `docker run` line of the dashboard's script. The address and the challenge stay the same, so
    `gateways.json` does not change.
+   An old gateway that is updated in place to 1.2.1 with its old start command stops at start. Create it again with
+   the script.
 
 Before you return a node to a version below 0.14.0, remove its new gateways from the list. Such a node cannot use
 them and loses a share of its exchange requests.
@@ -341,6 +351,11 @@ hour, so these files reach back about two and a half hours. A download in Server
 sends up to 3 MiB, which a rotated file stays under. Of a larger file it sends only the newest lines, and the dashboard
 says so; the complete files are in `logs/` in the node's home directory. Older lines exist only where the container's
 promtail has shipped them.
+
+`logs/metrics/metrics.log` holds one record a minute, with each gateway's request counts, timings and status codes per
+exchange path and per webhook host, and the number of errors. It never holds a webhook path, query or fragment, or an
+error text. The node merges an older gateway's per-URL webhook entries into one per host, as gateways from 1.2.0 on
+record them.
 
 ### Data fetch times
 

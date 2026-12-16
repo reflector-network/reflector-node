@@ -162,6 +162,14 @@ class SubscriptionProcessor {
 
         //get last sync data copy
         const syncData = this.__subscriptionManager.lastSyncData?.getSyncDataCopy() || {}
+        //keep the entries of the subscriptions active in the contract only. The set does not depend on this node's data
+        //sources or on what the config serves, so every node prunes the same entries; an active subscription that is
+        //not served keeps its entry
+        const activeIds = this.__subscriptionManager.activeSubscriptionIds
+        for (const id of Object.keys(syncData)) {
+            if (!activeIds.has(id))
+                delete syncData[id]
+        }
 
         const eventsContainer = new EventsContainer(this.contractId, timestamp, syncData)
         for (const subscription of subscriptions) {
