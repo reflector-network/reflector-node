@@ -1,14 +1,15 @@
 /*eslint-disable no-undef */
 const {Asset} = require('@reflector/reflector-shared')
 const SubscriptionProcessor = require('../../../src/domain/subscriptions/subscriptions-processor')
-const {getPricesForPair} = require('../../../src/domain/prices/price-manager')
+const {getPricesForPair, readSidesData} = require('../../../src/domain/prices/price-manager')
 const {logSubscriptionPrice} = require('../../../src/domain/prices/price-trail')
 const logger = require('../../../src/logger')
 const container = require('../../../src/domain/container')
 
 jest.mock('../../../src/domain/data-sources-manager', () => ({getNetwork: jest.fn()}))
 jest.mock('../../../src/domain/prices/price-manager', () => ({
-    getPricesForPair: jest.fn()
+    getPricesForPair: jest.fn(),
+    readSidesData: jest.fn()
 }))
 jest.mock('../../../src/domain/prices/price-trail', () => ({logSubscriptionPrice: jest.fn()}))
 jest.mock('../../../src/domain/subscriptions/subscriptions-sync-data', () => jest.fn().mockImplementation(({syncData, timestamp}) => ({
@@ -22,6 +23,9 @@ jest.mock('../../../src/domain/container', () => ({
         }
     }
 }))
+
+//what the one read of the round gives; the pricing only passes it on
+const sidesData = new Map([['src_USD', {assets: [], rows: [], report: {}}]])
 
 /**
  * @param {string[]} codes - asset codes an oracle of the source `src` lists; USD is the base asset of that source
@@ -54,6 +58,8 @@ describe('SubscriptionProcessor', () => {
         processor = new SubscriptionProcessor(contractId, subscriptionManagerMock)
         container.settingsManager.config = servingConfig(['BTC', 'ETH', 'EUR', 'XLM', 'DOGE'])
         getPricesForPair.mockReset()
+        readSidesData.mockReset()
+        readSidesData.mockResolvedValue(sidesData)
         logSubscriptionPrice.mockClear()
     })
 
@@ -70,6 +76,97 @@ describe('SubscriptionProcessor', () => {
         await expect(processor.getSubscriptionActions(timestamp)).resolves.toBe(null)
         expect(getPricesForPair).not.toHaveBeenCalled()
         expect(logSubscriptionPrice).not.toHaveBeenCalled()
+    })
+
+    describe('one choice for the whole round', () => {
+        const sub = (id, base, quote) => ({
+            id,
+            base: {source: 'src', asset: new Asset(2, base)},
+            quote: {source: 'src', asset: new Asset(2, quote)},
+            heartbeat: 10,
+            threshold: 1000,
+            lastCharge: 0,
+            webhook: [],
+            status: 0
+        })
+
+        it('all sides are read once, before the first subscription is priced', async () => {
+            getPricesForPair.mockResolvedValue({price: 1000n, decimals: 7})
+            subscriptionManagerMock.subscriptions = [sub(1n, 'BTC', 'USD'), sub(2n, 'ETH', 'EUR'), sub(3n, 'BTC', 'EUR')]
+
+            await processor.getSubscriptionActions(timestamp)
+
+            expect(readSidesData).toHaveBeenCalledTimes(1)
+            const [sides, readTimestamp] = readSidesData.mock.calls[0]
+            expect(sides.map(({source, asset}) => `${source}:${asset.code}`))
+                .toEqual(['src:BTC', 'src:USD', 'src:ETH', 'src:EUR', 'src:BTC', 'src:EUR'])
+            expect(readTimestamp).toBe(timestamp)
+            //the data is read after the webhooks of the served subscriptions are decrypted and before any price is asked for
+            const [readOrder] = readSidesData.mock.invocationCallOrder
+            expect(readOrder).toBeGreaterThan(subscriptionManagerMock.ensureWebhooksDecrypted.mock.invocationCallOrder[0])
+            expect(readOrder).toBeLessThan(getPricesForPair.mock.invocationCallOrder[0])
+            expect(getPricesForPair).toHaveBeenCalledTimes(3)
+            for (const call of getPricesForPair.mock.calls)
+                expect(call[3]).toBe(sidesData)
+        })
+
+        it('a node that lacks one side: getSubscriptionActions rejects, no charge is collected, the sync data is unchanged', async () => {
+            const lacking = Object.assign(new Error('This node does not hold 1 samples of the chosen set'), {code: 'ROUND_DATA_NOT_HELD', lacking: 1})
+            readSidesData.mockRejectedValue(lacking)
+            subscriptionManagerMock.subscriptions = [sub(1n, 'BTC', 'USD')] //due for a charge: lastCharge is 0
+            const SubscriptionsSyncData = require('../../../src/domain/subscriptions/subscriptions-sync-data')
+            SubscriptionsSyncData.mockClear()
+
+            await expect(processor.getSubscriptionActions(timestamp)).rejects.toBe(lacking)
+
+            expect(getPricesForPair).not.toHaveBeenCalled()
+            expect(logSubscriptionPrice).not.toHaveBeenCalled()
+            //no container, so no charge and no event, and no sync data was copied, built or signed
+            expect(subscriptionManagerMock.lastSyncData.getSyncDataCopy).not.toHaveBeenCalled()
+            expect(SubscriptionsSyncData).not.toHaveBeenCalled()
+        })
+
+        it('the data is read through the reader the runner gives, and priced from what that reader gives', async () => {
+            getPricesForPair.mockResolvedValue({price: 1000n, decimals: 7})
+            subscriptionManagerMock.subscriptions = [sub(1n, 'BTC', 'USD')]
+            //the runner's reader may read more than once; the processor prices from what it gives in the end
+            const laterData = new Map([['src_USD', {assets: [], rows: [], report: {}}]])
+            const readData = jest.fn(async read => {
+                await read()
+                return laterData
+            })
+
+            await processor.getSubscriptionActions(timestamp, undefined, readData)
+
+            expect(readData).toHaveBeenCalledTimes(1)
+            expect(readSidesData).toHaveBeenCalledTimes(1)
+            expect(readSidesData.mock.calls[0][1]).toBe(timestamp)
+            expect(getPricesForPair.mock.calls[0][3]).toBe(laterData)
+        })
+
+        it('a reader that gives null: getSubscriptionActions gives false, no charge is collected, the sync data is not read', async () => {
+            subscriptionManagerMock.subscriptions = [sub(1n, 'BTC', 'USD')] //due for a charge: lastCharge is 0
+            const SubscriptionsSyncData = require('../../../src/domain/subscriptions/subscriptions-sync-data')
+            SubscriptionsSyncData.mockClear()
+
+            await expect(processor.getSubscriptionActions(timestamp, undefined, () => Promise.resolve(null))).resolves.toBe(false)
+
+            expect(getPricesForPair).not.toHaveBeenCalled()
+            expect(subscriptionManagerMock.lastSyncData.getSyncDataCopy).not.toHaveBeenCalled()
+            expect(SubscriptionsSyncData).not.toHaveBeenCalled()
+        })
+
+        it('no served subscription: nothing is read and the tick goes on', async () => {
+            subscriptionManagerMock.subscriptions = [sub(1n, 'ZZZ', 'USD')] //the config does not list ZZZ
+
+            const result = await processor.getSubscriptionActions(timestamp)
+
+            expect(readSidesData).not.toHaveBeenCalled()
+            expect(getPricesForPair).not.toHaveBeenCalled()
+            expect(result.events).toHaveLength(0)
+            expect(result.charges).toHaveLength(0)
+            expect(result.syncData).toBeDefined()
+        })
     })
 
     it('should process no subscriptions if none are active', async () => {
@@ -275,7 +372,8 @@ describe('SubscriptionProcessor', () => {
             expect(getPricesForPair.mock.calls).toEqual([[
                 {source: 'src', asset: oracle.assets[0], baseAsset: oracle.baseAsset},
                 {source: 'src', asset: oracle.baseAsset, baseAsset: oracle.baseAsset},
-                timestamp
+                timestamp,
+                sidesData
             ]])
             expect(getPricesForPair.mock.calls[0][1].asset).toBe(oracle.baseAsset)
             expect(logSubscriptionPrice).toHaveBeenCalledTimes(1)
@@ -348,7 +446,8 @@ describe('SubscriptionProcessor', () => {
             expect(getPricesForPair.mock.calls).toEqual([[
                 {source: 'pubnet', asset: aqua, baseAsset: usdc},
                 {source: 'pubnet', asset: usdc, baseAsset: usdc},
-                timestamp
+                timestamp,
+                sidesData
             ]])
             expect(getPricesForPair.mock.calls[0][0].asset).toBe(aqua)
             expect(getPricesForPair.mock.calls[0][1].asset).toBe(usdc)
@@ -531,6 +630,8 @@ describe('the sync map keeps the entries of active subscriptions only', () => {
     beforeEach(() => {
         container.settingsManager.config = servingConfig(['BTC'])
         getPricesForPair.mockReset()
+        readSidesData.mockReset()
+        readSidesData.mockResolvedValue(sidesData)
         getPricesForPair.mockResolvedValue({price: 1000n, decimals: 7})
     })
 

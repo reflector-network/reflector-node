@@ -171,15 +171,21 @@ describe('getConcensusData — consensus', () => {
             setupContainer(i)
             container.tradesManager = tm
 
-            const result = await getConcensusData(
+            const getData = () => getConcensusData(
                 prodAssetsMap.source,
                 prodAssetsMap.baseAsset,
                 allAssets,
                 oracleTimestamp,
                 timeframe
             )
-            //5 timestamp entries; the node whose own feed reports zero for all 15 priced assets keeps none of them
-            expect(result.length).toBe(i === 6 ? 0 : 5)
+            //the node whose own feed reports zero for all 15 priced assets lacks the samples the others share
+            if (i === 6) {
+                await expect(getData()).rejects.toMatchObject({code: 'ROUND_DATA_NOT_HELD', lacking: 75})
+                continue
+            }
+            const result = await getData()
+            //5 timestamp entries
+            expect(result.length).toBe(5)
 
             const aggregated = aggregatePrices(result, 49)
             let assetsWithData = 0
@@ -190,7 +196,7 @@ describe('getConcensusData — consensus', () => {
                 }
             }
 
-            expect(assetsWithData).toBe(i === 6 ? 0 : 15)
+            expect(assetsWithData).toBe(15)
         }
     })
 
@@ -242,14 +248,14 @@ describe('getConcensusData — consensus', () => {
             return buildTradesData(prices)
         })
 
-        //the most frequent majority group is the full node set, so the two assets one node disagrees on are dropped
-        //on every node and all seven compute the same vector
-        const expected = new Array(minuteTimestamps.length).fill(null).map(() => [1n, undefined, undefined])
+        //six nodes share each asset and a group inside them shares all three, so the nodes that hold all three return
+        //them; the node that has a zero for the second asset and the one that has it for the third lack samples
+        const expected = new Array(minuteTimestamps.length).fill(null).map(() => [1n, 1n, 1n])
 
         for (let i = 0; i < nodes.length; i++) {
             setupContainer(i)
             container.tradesManager = tm
-            const result = await getConcensusData(
+            const getData = () => getConcensusData(
                 prodAssetsMap.source,
                 prodAssetsMap.baseAsset,
                 allAssets,
@@ -257,7 +263,11 @@ describe('getConcensusData — consensus', () => {
                 timeframe
             )
 
-            expect(result.map((ts) => ts.flatMap((entry) => entry[0]?.volume))).toEqual(expected)
+            if (i === 1 || i === 2) {
+                await expect(getData()).rejects.toMatchObject({code: 'ROUND_DATA_NOT_HELD', lacking: 5})
+                continue
+            }
+            expect((await getData()).map((ts) => ts.flatMap((entry) => entry[0]?.volume))).toEqual(expected)
         }
     })
 

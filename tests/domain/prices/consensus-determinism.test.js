@@ -1,5 +1,5 @@
 /*eslint-disable no-undef */
-const {Asset, ContractTypes} = require('@reflector/reflector-shared')
+const {Asset, ContractTypes, getMajority} = require('@reflector/reflector-shared')
 const container = require('../../../src/domain/container')
 const AssetsMap = require('../../../src/domain/prices/assets-map')
 const TradesManager = require('../../../src/domain/prices/trades-manager')
@@ -122,22 +122,44 @@ function serialize(result) {
         assetData.map(trade => `${trade.source}|${trade.volume}|${trade.quoteVolume}`))))
 }
 
+const notHeld = 'not held'
+
 /**
  * Runs the real selection once per node against one shared cache.
  * @param {string[]} pubkeys - cluster node pubkeys
  * @param {Asset[]} assets - assets to price
  * @param {TradesManager} tradesManager - the shared cache
  * @param {function(string): string[]} [nodeOrderFn] - the order one node's settings hold the node list in
- * @returns {Promise<string[]>} one serialised vector per node
+ * @returns {Promise<string[]>} one serialised vector per node, or 'not held' for a node that lacks samples of the chosen set
  */
 async function runEveryNode(pubkeys, assets, tradesManager, nodeOrderFn = () => pubkeys) {
     const vectors = []
     for (const pubkey of pubkeys) {
         setupContainer(nodeOrderFn(pubkey), pubkey)
         container.tradesManager = tradesManager
-        vectors.push(serialize(await getConcensusData(source, baseAsset, assets, oracleTimestamp, timeframe)))
+        try {
+            vectors.push(serialize(await getConcensusData(source, baseAsset, assets, oracleTimestamp, timeframe)))
+        } catch (err) {
+            if (err.code !== 'ROUND_DATA_NOT_HELD')
+                throw err
+            vectors.push(notHeld)
+        }
     }
     return vectors
+}
+
+/**
+ * @param {string[]} vectors - one per node, as runEveryNode returns them
+ * @param {boolean} [everyNodeHolds] - whether the scenario gives every node the data of the chosen samples, so that no
+ * node may be 'not held'. Pass false for a scenario where some nodes lack samples
+ * @returns {string[]} the distinct vectors of the nodes that hold the chosen samples; those nodes are a majority
+ */
+function holderVectors(vectors, everyNodeHolds = true) {
+    if (everyNodeHolds)
+        expect(vectors.filter(vector => vector === notHeld)).toEqual([])
+    const holders = vectors.filter(vector => vector !== notHeld)
+    expect(holders.length).toBeGreaterThanOrEqual(getMajority(vectors.length))
+    return [...new Set(holders)]
 }
 
 /**
@@ -160,8 +182,8 @@ describe('every honest node computes the same vector', () => {
 
         const vectors = await runEveryNode(pubkeys, assets, tradesManager)
 
-        expect(new Set(vectors).size).toBe(1)
-        expect(JSON.parse(vectors[0])).toEqual(new Array(4).fill(null).map(() => [['binance|1000|100000000000000']]))
+        expect(holderVectors(vectors)).toHaveLength(1)
+        expect(JSON.parse(holderVectors(vectors)[0])).toEqual(new Array(4).fill(null).map(() => [['binance|1000|100000000000000']]))
     })
 
     test('a trade source named "-" and an absent trade source are different samples', async () => {
@@ -179,8 +201,8 @@ describe('every honest node computes the same vector', () => {
 
         const vectors = await runEveryNode(pubkeys, assets, tradesManager)
 
-        expect(new Set(vectors).size).toBe(1)
-        expect(JSON.parse(vectors[0])).toEqual([])
+        expect(holderVectors(vectors)).toHaveLength(1)
+        expect(JSON.parse(holderVectors(vectors)[0])).toEqual([])
     })
 
     test('an expired asset is an empty row on every node', async () => {
@@ -196,8 +218,8 @@ describe('every honest node computes the same vector', () => {
             vectors.push(serialize(await getConcensusData(source, baseAsset, [btc, null], oracleTimestamp, timeframe)))
         }
 
-        expect(new Set(vectors).size).toBe(1)
-        expect(JSON.parse(vectors[0])).toEqual(everyMinute([['binance|1000|100000000000000'], []]))
+        expect(holderVectors(vectors)).toHaveLength(1)
+        expect(JSON.parse(holderVectors(vectors)[0])).toEqual(everyMinute([['binance|1000|100000000000000'], []]))
     })
 
     test('nobody publishes anything when the only agreed samples carry no volume', async () => {
@@ -210,8 +232,8 @@ describe('every honest node computes the same vector', () => {
 
         const vectors = await runEveryNode(pubkeys, assets, tradesManager)
 
-        expect(new Set(vectors).size).toBe(1)
-        expect(JSON.parse(vectors[0])).toEqual([])
+        expect(holderVectors(vectors)).toHaveLength(1)
+        expect(JSON.parse(holderVectors(vectors)[0])).toEqual([])
     })
 
     test('nobody publishes anything when no node has data', async () => {
@@ -224,7 +246,7 @@ describe('every honest node computes the same vector', () => {
 
         const vectors = await runEveryNode(pubkeys, assets, tradesManager)
 
-        expect(new Set(vectors).size).toBe(1)
-        expect(JSON.parse(vectors[0])).toEqual([])
+        expect(holderVectors(vectors)).toHaveLength(1)
+        expect(JSON.parse(holderVectors(vectors)[0])).toEqual([])
     })
 })

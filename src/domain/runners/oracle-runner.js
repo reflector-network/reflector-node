@@ -4,17 +4,19 @@ const container = require('../container')
 const {getPricesForContract} = require('../prices/price-manager')
 const {logFeedPrices} = require('../prices/price-trail')
 const logger = require('../../logger')
-const {getAccount} = require('../../utils')
+const {getAccount, withDeadline} = require('../../utils')
 const {getPriceDiff} = require('../../utils/price-utils')
 const {roundSyncDelay} = require('../sync-delays')
 const RunnerBase = require('./runner-base')
 const {getRetryTimes} = require('./round-read-retry')
-const {withPreBuildDeadline, tradesDataNotFoundCode} = RunnerBase
+const {withPreBuildDeadline, tradesDataNotFoundCode, dataNotHeldCode} = RunnerBase
 
 const DEFAULT_CACHE_SIZE = 3
 //the contract keeps at most 255 price updates, so the history window is at most 255 timeframes
 const MAX_PRICES_CACHE_SIZE = 255
 const minute = 60 * 1000
+//how long attempt 2 waits for the chain to say whether the round landed; no answer counts as not landed
+const roundOnChainTimeout = 5_000
 
 class OracleRunner extends RunnerBase {
     constructor(contractId, type) {
@@ -27,6 +29,13 @@ class OracleRunner extends RunnerBase {
     __lastLoadedEntries = new Map()
 
     __historyLoadFailed = false
+
+    /**
+     * The timestamp of the round whose history the last successful load was made for, so that the second attempt of a
+     * round does not load it again
+     * @type {number|null}
+     */
+    __historyLoadedFor = null
 
     /**
      * Whether the last contract state this runner read showed the contract initialized; false until one is read
@@ -81,6 +90,8 @@ class OracleRunner extends RunnerBase {
         let updateTxBuilder = null
         //set with the price update only: a rejected init transaction stays final
         let canBuildAgain = null
+        //set with the price update only: an init transaction is built the same way in every attempt
+        let prepareAttempt = null
         if (!contractState.isInitialized) {
             updateTxBuilder = async (account, fee, maxTime) => await buildOracleInitTransaction({
                 account,
@@ -98,33 +109,39 @@ class OracleRunner extends RunnerBase {
             && !txExpired
             && activeAssets > 0) {
 
-            const {prices: calculated, trail} = await this.__readPrices(timestamp)
-            const prices = await this.__getPricesToUpdate(
-                [...calculated],
-                timestamp,
-                settingsManager.getPriceHeartbeat(),
-                timeframe,
-                assets
-            )
-            //log only: written also when nothing is published below
-            logFeedPrices(this.contractId, timestamp, trail, calculated, prices)
-            if (prices.filter(price => price !== 0n).length === 0) {
-                logger.trace({msg: 'No prices to update', contract: this.contractId, timestamp})
-                return false //no prices to update
+            const syncTimestamp = timestamp + this.__delay
+            let prices = null
+            let lacksData = false
+            try {
+                prices = await this.__calcRoundPrices(timestamp, assets, timeframe, true)
+            } catch (err) {
+                //past attempt 1 the error goes to the worker, which writes the warning
+                if (err?.code !== dataNotHeldCode || Date.now() >= syncTimestamp + firstAttemptTimeout)
+                    throw err
+                //this node signs nothing in attempt 1 and reads again in attempt 2. A beam loads its history now, so that
+                //attempt 2 does not spend its time on it
+                lacksData = true
+                this.__warnDataNotHeld(timestamp, err)
+                await this.__loadHistoryEarly(timestamp, timeframe)
             }
+            if (!lacksData && !prices)
+                return false //no prices to update
 
-            updateTxBuilder = async (account, fee, maxTime) => await buildOraclePriceUpdateTransaction({
+            const buildUpdate = roundPrices => async (account, fee, maxTime) => await buildOraclePriceUpdateTransaction({
                 account,
                 network,
                 sorobanRpc,
                 admin,
-                prices,
+                prices: roundPrices,
                 timestamp,
                 contractId: this.contractId,
                 fee,
                 maxTime,
                 protocol
             })
+            updateTxBuilder = prices ? buildUpdate(prices) : null
+            prepareAttempt = async (submitAttempt, hasSigned) =>
+                await this.__prepareSecondRead(timestamp, assets, timeframe, sorobanRpc, hasSigned, buildUpdate)
             //the words go into the warning of the build that is built again
             canBuildAgain = async () => await this.__isRoundNotOnChain(timestamp, sorobanRpc) && 'the round is not on chain yet'
         } else {
@@ -141,57 +158,168 @@ class OracleRunner extends RunnerBase {
             return false
         }
 
-        await this.__buildAndSubmitTransaction(
+        const result = await this.__buildAndSubmitTransaction(
             updateTxBuilder,
             sourceAccount,
             baseFee,
             timestamp,
             this.__delay,
-            canBuildAgain
+            canBuildAgain,
+            prepareAttempt
         )
 
-        return true
+        //a round that attempt 2 passed over is not counted as processed by this node
+        return !result?.skipped
+    }
+
+    /**
+     * Reads the round's prices, applies the heartbeat and the thresholds, and writes the price trail. Both attempts use it
+     * @param {number} timestamp - the round's timestamp
+     * @param {Asset[]} assets - the contract's assets
+     * @param {number} timeframe - contract timeframe in milliseconds
+     * @param {boolean} useRetryGrid - whether a read that finds no data is repeated on the retry grid (attempt 1); attempt 2
+     * reads once, without waiting, and takes the on-chain price history loaded earlier in the round
+     * @returns {Promise<bigint[]|null>} the prices to publish, or null when there is nothing to publish
+     * @throws {Error} with the code of getPricesForContract when this node lacks the round's data
+     */
+    async __calcRoundPrices(timestamp, assets, timeframe, useRetryGrid) {
+        const {prices: calculated, trail} = useRetryGrid
+            ? await this.__readPrices(timestamp)
+            : await getPricesForContract(this.contractId, timestamp)
+        const prices = await this.__getPricesToUpdate(
+            [...calculated],
+            timestamp,
+            container.settingsManager.getPriceHeartbeat(),
+            timeframe,
+            assets,
+            !useRetryGrid
+        )
+        //log only: written also when nothing is published below
+        logFeedPrices(this.contractId, timestamp, trail, calculated, prices)
+        if (prices.filter(price => price !== 0n).length === 0) {
+            logger.trace({msg: 'No prices to update', contract: this.contractId, timestamp})
+            return null
+        }
+        return prices
+    }
+
+    /**
+     * Gives the build function of attempt 2. A node that signed nothing in attempt 1 first asks whether the round landed
+     * @param {number} timestamp - the round's timestamp
+     * @param {Asset[]} assets - the contract's assets
+     * @param {number} timeframe - contract timeframe in milliseconds
+     * @param {string[]} sorobanRpc - soroban rpc urls
+     * @param {boolean} hasSigned - whether attempt 1 set a pending transaction, so this node signed and sent its signature
+     * @param {function(bigint[]): function} buildUpdate - gives the build function for the prices
+     * @returns {Promise<function|null|false>} null when this node builds nothing in attempt 2, false when it builds
+     * nothing because the round is on chain
+     * @throws {Error} when this node still lacks the data of a round that is not on chain
+     */
+    async __prepareSecondRead(timestamp, assets, timeframe, sorobanRpc, hasSigned, buildUpdate) {
+        if (!hasSigned && !await this.__isRoundNotOnChainInTime(timestamp, sorobanRpc)) {
+            logger.debug({msg: 'The round is already on chain; attempt 2 is not needed', ...this.__contractInfo, timestamp})
+            return false
+        }
+        let prices
+        try {
+            prices = await this.__calcRoundPrices(timestamp, assets, timeframe, false)
+        } catch (err) {
+            //the other nodes landed the round meanwhile: not a fault of this node
+            if (err?.code === dataNotHeldCode && !await this.__isRoundNotOnChainInTime(timestamp, sorobanRpc))
+                return false
+            throw err
+        }
+        if (!prices)
+            return null
+        logger.info({msg: 'Attempt 2 is priced from a second read', ...this.__contractInfo, timestamp})
+        return buildUpdate(prices)
+    }
+
+    /**
+     * Asks the chain whether the round is missing, for at most roundOnChainTimeout
+     * @param {number} timestamp - the round's timestamp
+     * @param {string[]} sorobanRpc - soroban rpc urls
+     * @returns {Promise<boolean>} false only when the chain says the round landed; an error or no answer gives true
+     */
+    async __isRoundNotOnChainInTime(timestamp, sorobanRpc) {
+        try {
+            return await withDeadline(this.__isRoundNotOnChain(timestamp, sorobanRpc), roundOnChainTimeout, 'The chain did not answer in time.')
+        } catch (err) {
+            logger.debug({msg: 'The chain gave no answer about the round', ...this.__contractInfo, timestamp, reason: err?.message})
+            return true
+        }
+    }
+
+    /**
+     * A beam that lacks the data of the round loads its on-chain price history before attempt 2. A failed load is not an
+     * error of the round: attempt 2 loads it again
+     * @param {number} timestamp - the round's timestamp
+     * @param {number} timeframe - contract timeframe in milliseconds
+     * @returns {Promise<void>}
+     */
+    async __loadHistoryEarly(timestamp, timeframe) {
+        if (this.__oracleType === ContractTypes.ORACLE)
+            return
+        try {
+            await this.__loadPriceUpdateHistory(timestamp, timeframe, container.settingsManager.getPriceHeartbeat())
+        } catch (err) {
+            logger.debug({msg: 'Price history not loaded early; attempt 2 loads it', ...this.__contractInfo, timestamp, reason: err?.message})
+        }
     }
 
     /**
      * Reads the round's prices. A read that finds no data is repeated on a grid counted from the round's sync, so every
      * node reads at the same times; a retry that finds data builds in the attempt still open. The read only decides when
      * to look: the read times are the same on every node, but nodes that read a few seconds apart can price from different
-     * rows, and then they build different transactions and the round does not reach a majority
+     * rows, and then they build different transactions and the round does not reach a majority.
+     * A node that lacks part of the data before sync + 40 s does not read on: the error ends attempt 1, and attempt 2 reads
+     * again. From sync + 40 s on the grid goes to its last point, and then the error is thrown
      * @param {number} timestamp - the round's timestamp
      * @returns {Promise<{prices: bigint[], trail: object[]}>} the calculated prices
      */
     async __readPrices(timestamp) {
+        const syncTimestamp = timestamp + this.__delay
+        //a node that lacks data before the end of attempt 1 does not wait: the error ends attempt 1 and attempt 2 reads again
+        const isInAttempt1 = () => Date.now() < syncTimestamp + firstAttemptTimeout
+        let firstError
         try {
             return await getPricesForContract(this.contractId, timestamp)
-        } catch (firstError) {
-            if (firstError?.code !== tradesDataNotFoundCode)
-                throw firstError
-            const syncTimestamp = timestamp + this.__delay
-            for (const readTime of getRetryTimes(syncTimestamp, this.__roundLength)) {
-                if (readTime < Date.now())
-                    continue
-                await new Promise(resolve => setTimeout(resolve, readTime - Date.now()))
-                if (!this.isRunning)
-                    break
-                try {
-                    const result = await getPricesForContract(this.contractId, timestamp)
-                    logger.info({
-                        msg: 'Trades data found on a later read',
-                        ...this.__contractInfo,
-                        timestamp,
-                        readTime,
-                        attempt: Date.now() < syncTimestamp + firstAttemptTimeout ? 1 : 2
-                    })
-                    return result
-                } catch (e) {
-                    if (e?.code !== tradesDataNotFoundCode)
-                        throw e
-                    logger.debug({msg: 'Trades data not found yet; reading again', ...this.__contractInfo, timestamp, readTime})
-                }
-            }
-            throw firstError
+        } catch (err) {
+            if (err?.code === dataNotHeldCode && isInAttempt1())
+                throw err
+            if (err?.code !== tradesDataNotFoundCode && err?.code !== dataNotHeldCode)
+                throw err
+            firstError = err
         }
+        let lastError = firstError
+        for (const readTime of getRetryTimes(syncTimestamp, this.__roundLength)) {
+            if (readTime < Date.now())
+                continue
+            await new Promise(resolve => setTimeout(resolve, readTime - Date.now()))
+            if (!this.isRunning)
+                break
+            try {
+                const result = await getPricesForContract(this.contractId, timestamp)
+                logger.info({
+                    msg: 'Trades data found on a later read',
+                    ...this.__contractInfo,
+                    timestamp,
+                    readTime,
+                    attempt: isInAttempt1() ? 1 : 2
+                })
+                return result
+            } catch (e) {
+                if (e?.code === dataNotHeldCode) {
+                    if (isInAttempt1())
+                        throw e
+                    //the grid goes on to its last point: a later read may hold the data
+                    lastError = e
+                } else if (e?.code !== tradesDataNotFoundCode)
+                    throw e
+                logger.debug({msg: 'Trades data not found yet; reading again', ...this.__contractInfo, timestamp, readTime})
+            }
+        }
+        throw lastError
     }
 
     /**
@@ -207,7 +335,7 @@ class OracleRunner extends RunnerBase {
         const {lastTimestamp} = await getOracleContractState(this.contractId, sorobanRpc)
         const notOnChain = lastTimestamp < timestamp
         logger.debug({
-            msg: notOnChain ? 'Price update rejected: the round is not on chain yet' : 'Price update rejected: the round is already on chain',
+            msg: notOnChain ? 'The round is not on chain yet' : 'The round is already on chain',
             ...this.__contractInfo,
             timestamp,
             lastTimestamp: Number(lastTimestamp)
@@ -223,14 +351,16 @@ class OracleRunner extends RunnerBase {
      * @param {number} heartbeat - Heartbeat interval
      * @param {number} timeframe - Timeframe for price updates
      * @param {Asset[]} assets - Array of assets
+     * @param {boolean} [reuseHistory] - take the history loaded earlier in this round, when it was loaded for this timestamp
      * @returns {Promise<bigint[]>} - Updated prices
      * @throws {Error} when this tick's history load failed, so the node abstains
      */
-    async __getPricesToUpdate(prices, timestamp, heartbeat, timeframe, assets) {
+    async __getPricesToUpdate(prices, timestamp, heartbeat, timeframe, assets, reuseHistory = false) {
         if (this.__oracleType === ContractTypes.ORACLE)
             return prices
 
-        await this.__loadPriceUpdateHistory(timestamp, timeframe, heartbeat)
+        if (!(reuseHistory && this.__historyLoadedFor === timestamp))
+            await this.__loadPriceUpdateHistory(timestamp, timeframe, heartbeat)
         //no reference this tick: abstain rather than sign a payload the nodes that could read the history will not
         if (this.__historyLoadFailed)
             throw new Error('Price history load failed; abstaining from this tick')
@@ -279,6 +409,7 @@ class OracleRunner extends RunnerBase {
      */
     async __loadPriceUpdateHistory(timestamp, timeframe, heartbeat) {
         this.__historyLoadFailed = false //set again below only if this tick's load fails
+        this.__historyLoadedFor = null
         //the contract keeps at most MAX_PRICES_CACHE_SIZE updates, so a heartbeat longer than that many timeframes is clamped.
         //The effective heartbeat is therefore min(heartbeat, 255 timeframes): an entry older than the window is invisible
         //to every node alike, so all of them take the heartbeat branch together - deterministic, but shorter than configured
@@ -348,6 +479,8 @@ class OracleRunner extends RunnerBase {
         //record exactly what this tick loaded; the reference and the heartbeat decision are read from this set only, so
         //two nodes with different uptimes reach the same payload
         this.__lastLoadedEntries = new Map(Object.entries(entries).map(([key, value]) => [Number(key), restorePricesFromUpdate(value)]))
+        if (!this.__historyLoadFailed)
+            this.__historyLoadedFor = timestamp
     }
 
     /**

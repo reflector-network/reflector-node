@@ -305,11 +305,60 @@ while. Put it back once the exchange has recovered.
    ```
    Use your own container name.
 
-Operators can make the change at different times. A node that leaves an exchange out still uses the exchange data that
-most of the cluster agreed on, so it builds the same transactions as the other nodes. The change takes full effect once
-most nodes have made it.
+A round is priced only from the figures that a majority of the nodes read identically, and a node signs the round only
+if it has read all of those figures itself. It never takes a figure from another node. So the exchange counts in a round
+as long as a majority of the nodes still read it. A node that left it out earlier does not have the figures of that
+exchange, and it does not sign the exchanges rounds until the exchange stops counting. It writes the warning
+`This node lacks data of the round and does not sign it` for each of them.
 
-To put the exchange back, restore the previous `providers` list (or remove it) and restart the node.
+For example, in a cluster of 7 nodes a majority is 4. While 1, 2 or 3 nodes have left the exchange out, the exchange
+still counts and those nodes sign no exchanges round. When 3 nodes have left it, only 4 nodes sign. All four must sign;
+if one does not, the round is missed. Once 4 nodes have left it out, only 3 read it, the exchange no longer counts, and
+all nodes sign again, also those that still read it. A node that is down sends no report, so it counts as one that does
+not read the exchange. For this reason, agree on a short time and let all operators change their nodes within it.
+
+To put the exchange back, restore the previous `providers` list (or remove it) and restart the node. Adding an exchange,
+or a forex provider, to a node's list works in the same way. As long as fewer than a majority of the nodes have it,
+nothing changes: the exchange does not count and all nodes sign. Once a majority has it, it counts, and the nodes that
+do not have it yet do not sign until they do. With 4 of 7, all four must sign, so the last operators should follow
+quickly. For this reason, all operators make the change within a short agreed time.
+
+### A node that does not sign a round
+
+A node that logs `This node lacks data of the round and does not sign it` has not read all the figures that the round is
+priced from, or has read different ones. The other nodes go on without it, and the round lands as long as a majority of
+the nodes signs. The warning has these fields:
+
+- `lacking`: the number of figures (one exchange, asset and minute each) that the node does not have.
+- `byExchange`: how many of them each exchange accounts for.
+- `minutes`: the timestamps of the minutes with missing figures.
+
+Look for the cause in this order:
+
+- Every exchange in `byExchange`, and only the newest minute in `minutes`: the whole fetch of this node is too slow, so
+  it arrives after the round has read its data. See "Late" in the
+  [admin guide](docs/admin/guide/index.md#data-fetch-times), and check the gateways.
+- One exchange in `byExchange` for many minutes: the fetch of that exchange is slow or fails on this node. Check the
+  fetch times in the Admin Dashboard (see "Data fetch times" in the admin guide) and the log of the exchanges connector.
+- Gateways: a `gateways.json` with a list but no usable entry sends nothing, so the node fetches no exchanges data. The
+  node reports it as a connection issue.
+- A missing provider or key: the node reads fewer sources than the others. Compare its `dataSources` and `providers`
+  with those of the other operators.
+- Another `providers` list than the other nodes, for example after a change of exchanges that was not agreed.
+- The first minutes after a start: the node has not fetched the minutes of the round yet. The warning stops by itself.
+
+### Only a bare majority holds the data
+
+A node that logs `Only a bare majority of the nodes holds the data of the round` has chosen the data of a round that
+exactly a majority of the nodes hold. In a cluster of 7, four nodes hold it. The round still lands, but no signature is
+spare: if one of the holders cannot build or send its transaction, the round is missed. A node writes the warning each
+time it chooses the data of a round, and not in a cluster so small that all its nodes are the majority. The warning has
+these fields:
+
+- `requests`: the data sources and base assets of the round.
+- `holders`: the public keys of the nodes that hold the chosen set.
+- `notHolding`: the public keys of the nodes that do not. Look in the logs of those nodes for the warning of the
+  previous section.
 
 ## Subscriptions
 

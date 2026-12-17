@@ -3,6 +3,8 @@ const {getMedianPrice, getVWAP, getVolumeWeightedPrice, getPreciseValue, calcCro
 const logger = require('../../logger')
 const container = require('../container')
 const {dissentLog} = require('./dissent-log')
+const {chooseGroup, nodeBit} = require('./sample-groups')
+const {formatSourceAssetKey} = require('./sync-sources')
 
 /**
  * @typedef {import('./trades-manager').AssetTradeData} AssetTradeData
@@ -191,18 +193,18 @@ function aggrTradesData(assetsLength, concensusData) {
 }
 
 /**
+ * Prices one asset from the samples a round chose for it.
  * @param {string} source - data source
  * @param {Asset} baseAsset - base asset of the source
  * @param {Asset} asset - asset to price
  * @param {number} timestamp - current timestamp
- * @returns {Promise<AssetPrice>}
+ * @param {TimestampTradeData[]} rows - this node's own samples of the chosen set: one entry per minute, one row (this asset's)
+ * @param {NotAgreedSources} notAgreed - the exchanges this node held and the choice left out, for the price trail
+ * @returns {AssetPrice}
  */
-async function getPriceForAsset(source, baseAsset, asset, timestamp) {
-    const {settingsManager} = container
-    //the report is for the price trail only
-    const report = {}
-    const tradesData = aggrTradesData(1, await getConcensusData(source, baseAsset, [asset], timestamp, minute, report))
-    const decimals = settingsManager.getDecimals()
+function priceFromRows(source, baseAsset, asset, timestamp, rows, notAgreed) {
+    const decimals = container.settingsManager.getDecimals()
+    const tradesData = aggrTradesData(1, rows)
     if (!tradesData || tradesData.length === 0 || tradesData[0] === null) {
         logger.warn({msg: 'Volume for asset not found', asset: asset.toString(), timestamp, source, baseAsset: baseAsset.toString()})
         return {price: 0n, decimals, trail: null}
@@ -211,7 +213,53 @@ async function getPriceForAsset(source, baseAsset, asset, timestamp) {
     const price = prices[0]
     if (price === 0n)
         logger.debug({msg: 'Price for asset not found', asset: asset.toString(), timestamp, source, baseAsset: baseAsset.toString()})
-    return {price, decimals, trail: {asset: asset.code, source, ...details[0], notAgreed: report.notAgreed?.[0] || []}}
+    return {price, decimals, trail: {asset: asset.code, source, ...details[0], notAgreed}}
+}
+
+/**
+ * @typedef {Object} SideData
+ * @property {Asset[]} assets - the assets of the request, in the order of its rows
+ * @property {TimestampTradeData[]} rows - this node's own samples of the chosen set: one entry per minute, one row per asset
+ * @property {ConsensusReport} report - log only: what this node held and the choice left out
+ */
+
+/**
+ * Reads the data of every side of a subscription round with one choice, so that the one transaction is priced from one
+ * group of nodes. One request per source and base asset, each asset once, however many subscriptions use it. A side that
+ * is the base asset of its source is not read: it counts as 1.
+ * @param {ServedSide[]} sides - sides of every served subscription, repeats allowed
+ * @param {number} timestamp - timestamp of the round
+ * @returns {Promise<Map<string, SideData>>} by formatSourceAssetKey(source, baseAsset)
+ * @throws {Error} with code 'ROUND_DATA_NOT_HELD' when this node lacks a sample of the chosen set
+ */
+async function readSidesData(sides, timestamp) {
+    //the assets of each source and base asset, by code
+    const wanted = new Map()
+    for (const {source, asset, baseAsset} of sides) {
+        if (asset.code === baseAsset.code)
+            continue
+        const key = formatSourceAssetKey(source, baseAsset)
+        let request = wanted.get(key)
+        if (!request) {
+            request = {source, base: baseAsset, assets: new Map(), timestamp, timeframe: minute}
+            wanted.set(key, request)
+        }
+        if (!request.assets.has(asset.code))
+            request.assets.set(asset.code, asset)
+    }
+    //sorted, so the order of the subscriptions does not change the requests
+    const keys = [...wanted.keys()].sort(compareStrings)
+    const requests = keys.map(key => {
+        const request = wanted.get(key)
+        return {...request, assets: [...request.assets.values()].sort((a, b) => compareStrings(a.code, b.code))}
+    })
+    const result = new Map()
+    if (requests.length === 0)
+        return result
+    const reports = requests.map(() => ({}))
+    const rounds = await getRoundData(requests, reports)
+    keys.forEach((key, i) => result.set(key, {assets: requests[i].assets, rows: rounds[i], report: reports[i]}))
+    return result
 }
 
 /**
@@ -220,17 +268,28 @@ async function getPriceForAsset(source, baseAsset, asset, timestamp) {
  * @param {ServedSide} base - base side as the config serves it: {source, asset, baseAsset}
  * @param {ServedSide} quote - quote side as the config serves it
  * @param {number} timestamp - current timestamp
+ * @param {Map<string, SideData>} [sidesData] - result of readSidesData for a round with several pairs; without it the
+ * data of these two sides is read here
  * @returns {Promise<PairPrice>}
  */
-async function getPricesForPair(base, quote, timestamp) {
+async function getPricesForPair(base, quote, timestamp, sidesData = null) {
     const decimals = container.settingsManager.getDecimals()
+    if (!sidesData)
+        sidesData = await readSidesData([base, quote], timestamp)
 
-    const getSidePrice = ({source, asset, baseAsset}) => (asset === baseAsset
-        ? {price: getPreciseValue(1n, decimals), decimals, trail: {fixed: true, asset: asset.code}}
-        : getPriceForAsset(source, baseAsset, asset, timestamp))
+    const getSidePrice = ({source, asset, baseAsset}) => {
+        if (asset.code === baseAsset.code)
+            return {price: getPreciseValue(1n, decimals), decimals, trail: {fixed: true, asset: asset.code}}
+        const data = sidesData.get(formatSourceAssetKey(source, baseAsset))
+        const index = data ? data.assets.findIndex(a => a.code === asset.code) : -1
+        if (index < 0)
+            throw new Error(`The data of ${asset.code} (${source}) was not read for the round`)
+        const rows = data.rows.map(minuteRows => [minuteRows[index] || []])
+        return priceFromRows(source, baseAsset, asset, timestamp, rows, data.report.notAgreed?.[index] || [])
+    }
 
-    const baseAssetPrice = await getSidePrice(base)
-    const quoteAssetPrice = await getSidePrice(quote)
+    const baseAssetPrice = getSidePrice(base)
+    const quoteAssetPrice = getSidePrice(quote)
 
     const price = calcCrossPrice(quoteAssetPrice.price, baseAssetPrice.price, decimals)
     if (price === 0n)
@@ -239,21 +298,298 @@ async function getPricesForPair(base, quote, timestamp) {
 }
 
 /**
- * One bit per node, in the order the caller passes them - getConcensusData passes the cluster node set sorted by
- * pubkey, so the bit a node gets is a pure function of the node set. Bitwise operators coerce to signed 32-bit
- * integers, so index 32 would alias onto index 0 in a cluster that large; BigInt keeps every node distinct.
- * @param {Iterable<{pubkey: string}>} nodes - cluster nodes, already ordered by the caller
- * @returns {{pubkey: string, mask: BigInt}[]}
+ * @typedef {Object} DataRequest
+ * @property {string} source - data source
+ * @property {Asset} base - base asset of the source
+ * @property {Asset[]} assets - assets to get data for; an expired asset is null
+ * @property {number} timestamp - end of the newest minute of the round
+ * @property {number} timeframe - length of the round
  */
-function buildNodeMasks(nodes) {
-    return [...nodes].map(({pubkey}, index) => ({pubkey, mask: 1n << BigInt(index)}))
+
+/**
+ * @typedef {Object} FigureRecord
+ * @property {number} mask - the nodes that reported these two figures (one bit per node)
+ * @property {SourceSample} [own] - this node's own sample, when it reported these figures
+ */
+
+/**
+ * @typedef {Object} SampleRecord
+ * @property {number} request - index of the request
+ * @property {number} timestamp - minute
+ * @property {number} asset - index of the asset
+ * @property {string} exchange - the trade source, or the data source when the sample has none
+ * @property {Map<string, FigureRecord>} figures - the figures reported for the sample, by their two values
+ */
+
+/**
+ * Tells trade sources apart: an absent one, an empty one and '-' are three different values.
+ * @param {string} [tradeSource] - the trade source of a sample
+ * @returns {string}
+ */
+function sampleTag(tradeSource) {
+    return typeof tradeSource === 'string' ? `s${tradeSource.length}:${tradeSource}` : 'u'
 }
 
 /**
- * Consensus trades data for the minutes of one timeframe. This node's own rows are its source of truth: a sample of its
- * own is kept when a majority of the node set reported the same volumes for the same asset and trade source. The
- * agreement set of every kept non-zero sample is tallied over the window, and only samples whose agreement set covers
- * the most frequent one are returned, so every node of that group returns the same data for the whole window.
+ * Log only: the nodes that did not report a sample this node holds, told apart by whether they reported that trade
+ * source at all. The cached rows are only read.
+ * @param {DataRequest} request - the request the minute belongs to
+ * @param {number} timestamp - minute
+ * @param {Map<string, TimestampTradeData>} tradesData - every node's report for the minute
+ * @param {string[]} pubkeys - nodes of the config
+ * @param {string} self - this node
+ * @param {Set<string>} missing - filled with the nodes that did not hold a sample this node holds
+ * @param {Set<string>} mismatched - filled with the nodes that reported other figures for it
+ */
+function collectDissent(request, timestamp, tradesData, pubkeys, self, missing, mismatched) {
+    const ownRows = tradesData.get(self)
+    for (let assetIndex = 0; assetIndex < ownRows.length; assetIndex++) {
+        for (const sourceData of ownRows[assetIndex] || []) {
+            for (const pubkey of pubkeys) {
+                if (pubkey === self)
+                    continue
+                const nodeData = tradesData.get(pubkey)?.[assetIndex]?.find(d => d.source === sourceData.source)
+                if (nodeData && nodeData.volume === sourceData.volume && nodeData.quoteVolume === sourceData.quoteVolume)
+                    continue
+                (nodeData ? mismatched : missing).add(pubkey)
+                logger.debug({
+                    msg: 'Node data mismatch',
+                    timestamp,
+                    source: request.source,
+                    base: request.base.code,
+                    asset: assetIndex,
+                    node: pubkey,
+                    sourceData: normalizePriceData(sourceData),
+                    nodeData: normalizePriceData(nodeData)
+                })
+            }
+        }
+    }
+}
+
+/**
+ * Adds every node's samples of one minute to the table: for each sample, which nodes reported which figures. Only
+ * samples with volume count, and of two entries of one node for one trade source the first counts.
+ * @param {Map<string, SampleRecord>} table - the samples of the round
+ * @param {number} requestIndex - index of the request
+ * @param {DataRequest} request - the request
+ * @param {number} timestamp - minute
+ * @param {Map<string, TimestampTradeData>} tradesData - every node's report for the minute
+ * @param {Map<string, number>} bitOf - the bit of every node of the config
+ * @param {string} self - this node
+ */
+function addMinute(table, requestIndex, request, timestamp, tradesData, bitOf, self) {
+    for (const [pubkey, bit] of bitOf) {
+        const rows = tradesData.get(pubkey)
+        if (!rows)
+            continue
+        for (let assetIndex = 0; assetIndex < rows.length; assetIndex++) {
+            const entries = rows[assetIndex]
+            if (!Array.isArray(entries))
+                continue
+            const seen = new Set()
+            for (const entry of entries) {
+                if (!entry)
+                    continue
+                const tag = sampleTag(entry.source)
+                if (seen.has(tag))
+                    continue
+                seen.add(tag)
+                if (!(entry.volume > 0n))
+                    continue
+                const key = `${requestIndex}|${timestamp}|${assetIndex}|${tag}`
+                let sample = table.get(key)
+                if (!sample) {
+                    const exchange = entry.source || request.source
+                    sample = {request: requestIndex, timestamp, asset: assetIndex, exchange, figures: new Map()}
+                    table.set(key, sample)
+                }
+                const figureKey = `${entry.volume}/${entry.quoteVolume}`
+                let figure = sample.figures.get(figureKey)
+                if (!figure) {
+                    figure = {mask: 0}
+                    sample.figures.set(figureKey, figure)
+                }
+                figure.mask |= bit
+                if (pubkey === self)
+                    figure.own = {volume: entry.volume, quoteVolume: entry.quoteVolume, source: entry.source}
+            }
+        }
+    }
+}
+
+/**
+ * The data a round is priced from, for all requests at once. One choice covers everything the transaction is priced
+ * from, so every node that holds the chosen samples prices the same figures. The reports of all nodes only decide which
+ * samples count; the returned figures are this node's own.
+ * @param {DataRequest[]} requests - no two with the same source and base
+ * @param {ConsensusReport[]} [reports] - log only, one per request: filled with what this node held and did not use
+ * @returns {Promise<Array<TimestampTradeData[]>>} per request: one entry per minute that has a chosen sample, each with one
+ * row per asset, holding this node's own samples only; an empty list for a request without any
+ * @throws {Error} when this node lacks a sample of the chosen set: code 'ROUND_DATA_NOT_HELD', `lacking` (number of
+ * samples), `byExchange` (exchange -> samples) and `minutes` (sorted timestamps)
+ */
+async function getRoundData(requests, reports = []) {
+    const {settingsManager, tradesManager} = container
+
+    //every node enumerates the same nodes in the same order: sorted by pubkey, never by Map insertion order
+    const pubkeys = [...settingsManager.nodes.values()]
+        .map(({pubkey}) => pubkey)
+        .sort(compareStrings)
+    const nodesCount = pubkeys.length
+    const majorityCount = getMajority(nodesCount)
+    const self = settingsManager.appConfig.publicKey
+    //a node that is not in the config has no bit, so it holds nothing
+    const bitOf = new Map(pubkeys.map((pubkey, index) => [pubkey, nodeBit(index, nodesCount)]))
+
+    /**@type {Map<string, SampleRecord>} */
+    const table = new Map()
+    //log only: per request and asset, the samples with volume this node held, by exchange; null without a report, and
+    //once a count has failed, so a partial count never reaches the report
+    const held = []
+
+    for (let requestIndex = 0; requestIndex < requests.length; requestIndex++) {
+        const request = requests[requestIndex]
+        const {source, base, assets, timestamp, timeframe} = request
+        logger.trace({
+            msg: 'Getting concensus data',
+            source,
+            base: base.toString(),
+            assets: assets.filter(a => a).map(a => a.toString()),
+            expired: assets.filter(a => !a).length,
+            timestamp,
+            timeframe,
+            nodes: pubkeys
+        })
+
+        let counts = reports[requestIndex] ? assets.map(() => new Map()) : null
+        //log only: members that did not hold a sample this node holds, told apart by whether they reported that trade source
+        const missing = new Set()
+        const mismatched = new Set()
+
+        //get trades data for the minutes of the round
+        let currentTimestamp = timestamp - timeframe
+        while (currentTimestamp < timestamp) {
+            currentTimestamp += minute
+
+            const tradesData = await tradesManager.getTradesData(source, base, assets, currentTimestamp)
+
+            //log only: what this node holds for the minute is counted before any of the skips below
+            if (counts) {
+                try {
+                    countSamples(counts, tradesData.get(self))
+                } catch (err) {
+                    counts = null
+                    warnNotAgreedFailed(err)
+                }
+            }
+
+            //every node's row takes part, also when this node has none for the minute
+            addMinute(table, requestIndex, request, currentTimestamp, tradesData, bitOf, self)
+
+            //log only: the members that hold a row for the minute; Trades.getTradesData returns an entry for every node
+            //that ever pushed anything, and its value is null when that node has nothing for this minute
+            let presentCount = 0
+            for (const pubkey of pubkeys)
+                if (tradesData.get(pubkey))
+                    presentCount++
+            if (presentCount < majorityCount) {
+                logger.debug({msg: 'No majority for trades data', timestamp: currentTimestamp, source, base: base.code, present: presentCount, required: majorityCount})
+                continue
+            }
+            if (!tradesData.get(self)) {
+                logger.debug({msg: 'Current node data missing', timestamp: currentTimestamp, source})
+                continue
+            }
+            collectDissent(request, currentTimestamp, tradesData, pubkeys, self, missing, mismatched)
+        }
+        held.push(counts)
+
+        //log only
+        dissentLog.report({
+            source,
+            base: base.code,
+            missing: [...missing].sort(compareStrings),
+            mismatched: [...mismatched].sort(compareStrings),
+            self
+        })
+    }
+
+    //how many samples have exactly the set of nodes that reported them, over the whole round
+    const setCounts = new Map()
+    for (const {figures} of table.values())
+        for (const {mask} of figures.values())
+            setCounts.set(mask, (setCounts.get(mask) || 0) + 1)
+    const choice = chooseGroup(setCounts, nodesCount, majorityCount)
+
+    const byMinute = requests.map(() => new Map())
+    const lacking = {count: 0, byExchange: new Map(), minutes: new Set()}
+    if (choice) {
+        const members = mask => pubkeys.filter(pubkey => (bitOf.get(pubkey) & mask) !== 0)
+        logger.debug({
+            msg: 'Sample group chosen',
+            requests: requests.map(({source, base}) => `${source}/${base.toString()}`),
+            shared: choice.shared,
+            group: members(choice.group),
+            holders: members(choice.holders)
+        })
+        //with a bare majority of holders, one node that cannot build or send stops the round: the operators must see it.
+        //A cluster that is so small that all its nodes are the majority has no spare signature to lose anyway
+        const holders = members(choice.holders)
+        if (holders.length === majorityCount && majorityCount < nodesCount)
+            logger.warn({
+                msg: 'Only a bare majority of the nodes holds the data of the round',
+                requests: requests.map(({source, base}) => `${source}/${base.toString()}`),
+                holders,
+                notHolding: pubkeys.filter(pubkey => !holders.includes(pubkey))
+            })
+        for (const sample of table.values()) {
+            for (const {mask, own} of sample.figures.values()) {
+                if ((mask & choice.group) !== choice.group)
+                    continue
+                if (!own) {
+                    lacking.count++
+                    lacking.byExchange.set(sample.exchange, (lacking.byExchange.get(sample.exchange) || 0) + 1)
+                    lacking.minutes.add(sample.timestamp)
+                    continue
+                }
+                const minutes = byMinute[sample.request]
+                if (!minutes.has(sample.timestamp))
+                    minutes.set(sample.timestamp, requests[sample.request].assets.map(() => []))
+                minutes.get(sample.timestamp)[sample.asset].push(own)
+            }
+        }
+    }
+
+    const results = byMinute.map(minutes => [...minutes]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, rows]) => {
+            //the order of the exchanges is the same on every node
+            for (const row of rows)
+                row.sort((a, b) => compareStrings(a.source ?? '', b.source ?? ''))
+            return rows
+        }))
+    requests.forEach(({source, base}, requestIndex) => {
+        if (!choice)
+            logger.debug({msg: 'No matching nodes found', source, base: base.code})
+        //log only: what this node held and the data it priced from
+        if (reports[requestIndex] && held[requestIndex])
+            reportNotAgreed(reports[requestIndex], held[requestIndex], results[requestIndex])
+    })
+
+    if (lacking.count > 0) {
+        const error = new Error(`This node does not hold ${lacking.count} samples of the chosen set`)
+        error.code = 'ROUND_DATA_NOT_HELD' //RunnerBase.dataNotHeldCode
+        error.lacking = lacking.count
+        error.byExchange = Object.fromEntries([...lacking.byExchange].sort((a, b) => compareStrings(a[0], b[0])))
+        error.minutes = [...lacking.minutes].sort((a, b) => a - b)
+        throw error
+    }
+    return results
+}
+
+/**
+ * Consensus trades data for the minutes of one timeframe: a request of getRoundData on its own.
  * @param {string} source - source of the data
  * @param {Asset} base - base asset
  * @param {Asset[]} assets - assets to get data for
@@ -264,164 +600,8 @@ function buildNodeMasks(nodes) {
  * @returns {Promise<TimestampTradeData[]>}
  */
 async function getConcensusData(source, base, assets, timestamp, timeframe, report) {
-    const {settingsManager, tradesManager} = container
-
-    const majorityCount = getMajority(settingsManager.nodes.size)
-    const currentPubkey = settingsManager.appConfig.publicKey
-
-    //every node enumerates the same nodes in the same order: sorted by pubkey, never by Map insertion order
-    const nodes = buildNodeMasks(
-        [...settingsManager.nodes.values()]
-            .map(({pubkey}) => ({pubkey}))
-            .sort((a, b) => compareStrings(a.pubkey, b.pubkey))
-    )
-
-    logger.trace({msg: 'Getting concensus data', source, base: base.toString(), assets: assets.filter(a => a).map(a => a.toString()), expired: assets.filter(a => !a).length, timestamp, timeframe, nodes: nodes.map(n => n.pubkey)})
-
-    const currentNodeMask = nodes.find(n => n.pubkey === currentPubkey)?.mask ?? 0n
-
-    const isSameData = (a, b) =>
-        a.volume === b.volume &&
-        a.quoteVolume === b.quoteVolume
-
-    let currentTimestamp = timestamp - timeframe
-    /**@type {Map<BigInt, {occurrences: number, nodes: Set<string>}>} */
-    const masks = new Map()
-    //log only: members that did not hold a sample this node kept, told apart by whether they reported that trade source
-    const missing = new Set()
-    const mismatched = new Set()
-    const candidate = []
-    //log only: per asset, the samples with volume this node held, by exchange; null without a report, and once a count
-    //has failed, so a partial count never reaches the report
-    let held = report ? assets.map(() => new Map()) : null
-
-    //get trades data for the current timestamp
-    while (currentTimestamp < timestamp) {
-        currentTimestamp += minute
-
-        const tradesData = await tradesManager.getTradesData(
-            source,
-            base,
-            assets,
-            currentTimestamp
-        )
-
-        //log only: what this node holds for the minute is counted before any of the skips below
-        if (held) {
-            try {
-                countSamples(held, tradesData.get(currentPubkey))
-            } catch (err) {
-                held = null
-                warnNotAgreedFailed(err)
-            }
-        }
-
-        //count the cluster members that actually hold a row for this minute - Trades.getTradesData returns an entry
-        //for every node that ever pushed anything, and its value is null when that node has nothing for this minute
-        let presentCount = 0
-        for (const {pubkey} of nodes)
-            if (tradesData.get(pubkey))
-                presentCount++
-
-        //skip if majority is not possible
-        if (presentCount < majorityCount) {
-            logger.debug({msg: 'No majority for trades data', timestamp: currentTimestamp, source, base: base.code, present: presentCount, required: majorityCount})
-            continue
-        }
-
-        //skip if no data for the current node
-        const currentNodeData = tradesData.get(currentPubkey)
-        if (!currentNodeData) {
-            logger.debug({msg: 'Current node data missing', timestamp: currentTimestamp, source})
-            continue
-        }
-
-        //check every sample of the current node against the other nodes; the cached rows are never modified
-        const timestampData = currentNodeData.map(() => [])
-        for (let assetIndex = 0; assetIndex < currentNodeData.length; assetIndex++) {
-            const assetData = currentNodeData[assetIndex] || []
-            //last source first, as main walks them: the order agreement sets are first seen in breaks ties below
-            for (let sourceIndex = assetData.length - 1; sourceIndex >= 0; sourceIndex--) {
-                const sourceData = assetData[sourceIndex]
-                let sampleMask = currentNodeMask
-                const sampleNodes = new Set([currentPubkey])
-                for (const {pubkey, mask} of nodes) {
-                    if (pubkey === currentPubkey)
-                        continue
-
-                    const nodeData = tradesData.get(pubkey)?.[assetIndex]?.find(d => d.source === sourceData.source)
-
-                    //skip if no data for the node or if the data doesn't match
-                    if (!nodeData || !isSameData(nodeData, sourceData)) {
-                        (nodeData ? mismatched : missing).add(pubkey)
-                        logger.debug({
-                            msg: 'Node data mismatch',
-                            timestamp: currentTimestamp,
-                            source,
-                            base: base.code,
-                            asset: assetIndex,
-                            node: pubkey,
-                            sourceData: normalizePriceData(sourceData),
-                            nodeData: normalizePriceData(nodeData)
-                        })
-                        continue
-                    }
-
-                    //add the node mask to the sample's agreement set
-                    sampleMask |= mask
-                    sampleNodes.add(pubkey)
-                }
-
-                //skip the sample if the majority is not reached
-                if (sampleNodes.size < majorityCount)
-                    continue
-
-                timestampData[assetIndex].unshift({sample: sourceData, mask: sampleMask})
-
-                //increment the mask count for the sample's agreement set (skip zero prices - they trivially agree
-                //across all nodes)
-                if (sourceData.volume > 0n) {
-                    let maskStats = masks.get(sampleMask)
-                    if (!maskStats) {
-                        maskStats = {occurrences: 0, nodes: sampleNodes}
-                        masks.set(sampleMask, maskStats)
-                    }
-                    maskStats.occurrences++
-                }
-            }
-        }
-        //push the current node data to the candidate list
-        candidate.push(timestampData)
-    }
-
-    //log only
-    dissentLog.report({
-        source,
-        base: base.code,
-        missing: [...missing].sort(compareStrings),
-        mismatched: [...mismatched].sort(compareStrings),
-        self: currentPubkey
-    })
-    if (masks.size === 0) {
-        logger.debug({msg: 'No matching nodes found', source, base: base.code})
-        if (held) //log only: nothing is returned, so nothing this node held was agreed
-            reportNotAgreed(report, held, [])
-        return []
-    }
-    //the most frequent agreement set; among equally frequent ones the first seen wins
-    let bestMask = null
-    for (const [mask, {occurrences}] of masks)
-        if (bestMask === null || occurrences > masks.get(bestMask).occurrences)
-            bestMask = mask
-
-    //keep only the samples whose agreement set covers the best mask
-    const result = candidate.map(timestampData => timestampData.map(assetData => assetData
-        .filter(({mask}) => (mask & bestMask) === bestMask)
-        .map(({sample}) => sample)))
-    logger.debug({msg: 'Best matching mask found', source, base: base.code, bestMask: bestMask.toString(16), occurrences: masks.get(bestMask).occurrences, nodes: [...masks.get(bestMask).nodes].join(', ')})
-    if (held) //log only
-        reportNotAgreed(report, held, result)
-    return result
+    const [data] = await getRoundData([{source, base, assets, timestamp, timeframe}], report ? [report] : [])
+    return data
 }
 
 /**
@@ -508,6 +688,7 @@ function normalizePriceData(data) {
 module.exports = {
     getPricesForContract,
     getPricesForPair,
+    readSidesData,
     getConcensusData,
-    buildNodeMasks
+    getRoundData
 }

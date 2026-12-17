@@ -163,7 +163,11 @@ The "Data fetch" entry of the left menu shows the last hour of price fetches per
 
 - "Late" means the fetch succeeded but took more than 25 s, counted from when the node starts the fetch, 15 s after the
   minute, or from when a minute began to wait for an earlier fetch. Such a fetch delivers after the other nodes have
-  stopped waiting, 40 s after the minute, so the round was priced without this node's newest minute.
+  stopped waiting, 40 s after the minute. When enough of the other nodes have that minute, they price the round with it.
+  This node does not sign the first attempt of an oracle or beam round. It signs the second attempt, 60 s after the
+  minute, only when the round is not on chain yet and its data has arrived by then. A node that lacks data of a
+  subscriptions round reads it again 45, 50 and 55 s after the minute, while no transaction of the round is on chain,
+  and signs the round when its data has arrived by then; otherwise it signs nothing in that round.
 - "Skipped" fetches count as failed. The node never started them: a newer minute took their place while an earlier fetch
   was still running, or an earlier connector call had still not settled.
 - For `exchanges`, look at the gateway column first.

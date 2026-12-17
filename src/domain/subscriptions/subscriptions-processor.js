@@ -2,7 +2,7 @@ const {sortObjectKeys} = require('@reflector/reflector-shared')
 const {sha256} = require('../../utils/crypto-helper')
 const logger = require('../../logger')
 const container = require('../container')
-const {getPricesForPair} = require('../prices/price-manager')
+const {getPricesForPair, readSidesData} = require('../prices/price-manager')
 const {logSubscriptionPrice} = require('../prices/price-trail')
 const {getPriceDiff} = require('../../utils/price-utils')
 const dataSourcesManager = require('../data-sources-manager')
@@ -147,9 +147,13 @@ class SubscriptionProcessor {
     /**
      * @param {number} timestamp - timestamp
      * @param {Function} [bound] - bounds the rpc reads behind the event processing
-     * @returns {Promise<EventsContainer|null>} null on a tick that had to reload every subscription: it builds nothing
+     * @param {function(function(): Promise<Map>): Promise<Map|null>} [readData] - runs the read of the round's price
+     * data, which it may repeat; it resolves null when this node builds nothing in the round. Without it the data is
+     * read once
+     * @returns {Promise<EventsContainer|null|false>} null on a tick that had to reload every subscription, false when
+     * readData gave null: neither builds anything
      */
-    async getSubscriptionActions(timestamp, bound) {
+    async getSubscriptionActions(timestamp, bound, readData = read => read()) {
         //process last events; a tick that made the full reload abstains, because its reads were not bounded (N-1)
         if (await this.__subscriptionManager.processLastEvents(bound))
             return null
@@ -159,6 +163,15 @@ class SubscriptionProcessor {
         const subscriptions = this.__getServed(this.__subscriptionManager?.subscriptions || [], servedAssets)
         //only a served subscription is decrypted
         await this.__subscriptionManager.ensureWebhooksDecrypted(subscriptions)
+
+        //one transaction covers every subscription, so the data of all their sides is read with one choice. Only this
+        //read is repeated when this node lacks data: the events above are read once, so the subscriptions stay the ones
+        //the other nodes priced. It is outside the try below: a node that still lacks data of the chosen set ends the
+        //tick before any charge or sync data
+        const sides = subscriptions.flatMap(({base, quote}) => [resolveSide(servedAssets, base), resolveSide(servedAssets, quote)])
+        const sidesData = subscriptions.length > 0 ? await readData(() => readSidesData(sides, timestamp)) : new Map()
+        if (!sidesData)
+            return false
 
         //get last sync data copy
         const syncData = this.__subscriptionManager.lastSyncData?.getSyncDataCopy() || {}
@@ -188,7 +201,8 @@ class SubscriptionProcessor {
                     eventsContainer.addCharge(subscription.id)
 
                 //get price for the pair from the last minute; each side is priced as the asset the config holds
-                const priceData = await getPricesForPair(resolveSide(servedAssets, base), resolveSide(servedAssets, quote), timestamp)
+                const priceData = await getPricesForPair(
+                    resolveSide(servedAssets, base), resolveSide(servedAssets, quote), timestamp, sidesData)
                 //get last price and last notification timestamp from sync data
                 const lastPrice = BigInt(eventsContainer.syncData[id]?.lastPrice || 0)
                 const lastNotification = eventsContainer.syncData[id]?.lastNotification || 0

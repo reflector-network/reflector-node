@@ -162,6 +162,7 @@ const runnerStoppedMessage = 'Runner stopped'
 const rescheduleStep = 60000
 const tickSkippedMessage = 'Tick skipped: its submission deadlines passed before the round started'
 const tradesDataNotFoundCode = 'TRADES_DATA_NOT_FOUND' //set by price-manager when no consensus trades data exists
+const dataNotHeldCode = 'ROUND_DATA_NOT_HELD' //set by price-manager when this node lacks data of the round it prices
 
 /**
  * A deadline that expired is logged as one line; anything else is logged as a full error object. A build deadline
@@ -389,6 +390,8 @@ class RunnerBase {
             else if (err?.code === tradesDataNotFoundCode && process.uptime() * 1000 < 2 * this.__timeframe)
                 //a node that just started has not gathered its peers' trades data yet
                 logger.warn({msg: 'No trades data yet after the start', ...this.__contractInfo, timestamp, reason: err.message})
+            else if (err?.code === dataNotHeldCode)
+                this.__warnDataNotHeld(timestamp, err)
             else
                 logger.error({err, msg: 'Error in worker', ...this.__contractInfo, timestamp})
         } finally {
@@ -397,6 +400,16 @@ class RunnerBase {
             this.__payloadMajorityData.resolve(false)
             this.__scheduleWorker(this.__getNextTimestamp(timestamp))
         }
+    }
+
+    /**
+     * Writes the warning for a round whose data this node lacks. Not a fault: the node signs only what it holds itself,
+     * and the cluster goes on without it
+     * @param {number} timestamp - the round's timestamp
+     * @param {Error} err - the error with the code dataNotHeldCode
+     */
+    __warnDataNotHeld(timestamp, err) {
+        logger.warn({msg: 'This node lacks data of the round and does not sign it', ...this.__contractInfo, timestamp, lacking: err.lacking, byExchange: err.byExchange, minutes: err.minutes})
     }
 
     /**
@@ -521,7 +534,8 @@ class RunnerBase {
     }
 
     /**
-     * @param {function} buildTxFn - build function
+     * @param {function|null} buildTxFn - build function of attempt 1. It may be null only together with prepareAttempt:
+     * attempt 1 is then passed over, without an error
      * @param {Account} account - account object
      * @param {number} baseFee - base fee
      * @param {number} timestamp - sync timestamp
@@ -529,11 +543,18 @@ class RunnerBase {
      * @param {(function(): Promise<boolean|string>)|null} [canBuildAgain] - asked after a build the simulation rejected.
      * It resolves false when building again cannot help; otherwise true, or a few words saying why, which the warning
      * of that build carries. Without it a rejection is final
+     * @param {(function(number, boolean): Promise<function|null|false>)|null} [prepareAttempt] - gives the build function
+     * of each later attempt, called with the zero-based number of the attempt and hasSigned: true when an earlier attempt
+     * of this round set a pending transaction, so this node signed and sent its signature. Attempt 2 starts at the end of
+     * attempt 1's window and never earlier, so every node prepares it at the same moment. It resolves null when this node
+     * builds nothing in that attempt, and false when it builds nothing because the round has landed: that end is quiet,
+     * and the errors of the earlier attempts are not written. What it throws reaches the caller as it is. Without it
+     * every attempt uses buildTxFn and attempt 2 follows a failed attempt 1 at once
      * @returns {Promise<LandedTransaction>} the submission result and the built transaction that landed. A caller that
      * needs anything from the build reads it from this tx: a build abandoned by its deadline keeps running and must not
-     * be able to decide anything
+     * be able to decide anything. When prepareAttempt gave null or false the result is {response: null, tx: null, skipped: true}
      */
-    async __buildAndSubmitTransaction(buildTxFn, account, baseFee, timestamp, syncDelay = 0, canBuildAgain = null) {
+    async __buildAndSubmitTransaction(buildTxFn, account, baseFee, timestamp, syncDelay = 0, canBuildAgain = null, prepareAttempt = null) {
         const errors = []
 
         const {settingsManager} = container
@@ -545,10 +566,38 @@ class RunnerBase {
         if (this.__isTxExpired(timestamp, syncDelay))
             throw new Error(tickSkippedMessage)
 
+        let attemptBuildFn = buildTxFn
+        //set once an attempt has signed the transaction and sent the signature to the peers
+        let hasSigned = false
         for (let submitAttempt = 0; submitAttempt < maxSubmitAttempts; submitAttempt++) {
             if (!this.isRunning) { //stopped or removed mid-flight
                 logger.debug({msg: 'Runner stopped, abandoning the transaction.', ...this.__contractInfo, syncTimestamp})
                 throw new Error(runnerStoppedMessage)
+            }
+            if (prepareAttempt && submitAttempt > 0) {
+                //every node prepares this attempt at the same moment: the end of attempt 1's window, even when attempt 1
+                //failed or was passed over earlier
+                const waitMs = getMaxTime(syncTimestamp, 0, roundLength) * 1000 - Date.now()
+                if (waitMs > 0)
+                    await new Promise(resolve => setTimeout(resolve, waitMs))
+                if (!this.isRunning)
+                    throw new Error(runnerStoppedMessage)
+                try {
+                    attemptBuildFn = await prepareAttempt(submitAttempt, hasSigned)
+                } catch (e) {
+                    this.__logAttemptErrors(errors)
+                    throw e
+                }
+                if (!this.isRunning)
+                    throw new Error(runnerStoppedMessage)
+                if (!attemptBuildFn) { //this node builds nothing in this attempt
+                    //false: the round landed, so what the earlier attempts met is not an error worth writing
+                    if (attemptBuildFn !== false)
+                        this.__logAttemptErrors(errors)
+                    return {response: null, tx: null, skipped: true}
+                }
+            } else if (prepareAttempt && !attemptBuildFn) {
+                continue //attempt 1 is passed over: this node does not build it
             }
             try {
                 //per attempt: a response an earlier attempt left behind must never pair with this attempt's tx (N-4)
@@ -560,7 +609,8 @@ class RunnerBase {
                 if (maxTime * 1000 < Date.now()) //if the max time is already passed
                     throw new Error(txTimeoutMessage)
 
-                const tx = await this.__buildTransaction(buildTxFn, account, fee, maxTime, {syncTimestamp, submitAttempt}, canBuildAgain)
+                const round = {syncTimestamp, submitAttempt}
+                const tx = await this.__buildTransaction(attemptBuildFn, account, fee, maxTime, round, canBuildAgain)
                 //reflector-shared substitutes a footprint-restore transaction when the simulation demands one. The flag is
                 //non-enumerable and does not survive an xdr rebuild, so it is read here, before anything re-parses the tx.
                 const isRestore = !!tx?.transaction?.isRestore
@@ -570,6 +620,7 @@ class RunnerBase {
                 logger.trace({msg: 'Transaction XDR', tx: tx?.transaction.toXdr()})
                 if (tx) { //if tx is null, it means that update is not required on the blockchain, but we need to apply it locally
                     const pendingTx = this.__setPendingTransaction(tx, maxTime)
+                    hasSigned = true
                     this.__trySubmitTransaction()
                     response = await pendingTx.submitPromise
 
@@ -595,9 +646,16 @@ class RunnerBase {
                 errors.push(e)
             }
         }
+        this.__logAttemptErrors(errors)
+        throw new Error('Failed to submit transaction. See logs for details.')
+    }
+
+    /**
+     * @param {Error[]} errors - what the failed attempts of a round collected
+     */
+    __logAttemptErrors(errors) {
         for (const e of errors)
             logger.error(isExpectedTimeout(e) ? e.message : e)
-        throw new Error('Failed to submit transaction. See logs for details.')
     }
 
     /**
@@ -739,4 +797,5 @@ module.exports = RunnerBase
 module.exports.runnerStoppedMessage = runnerStoppedMessage
 module.exports.tickSkippedMessage = tickSkippedMessage
 module.exports.tradesDataNotFoundCode = tradesDataNotFoundCode
+module.exports.dataNotHeldCode = dataNotHeldCode
 module.exports.withPreBuildDeadline = withPreBuildDeadline

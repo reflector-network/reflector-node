@@ -44,12 +44,34 @@ Check [examples](https://github.com/reflector-network/reflector-contract#usage-e
 ### How a price is calculated
 
 Every minute each node sends the other nodes what it read from its data sources, per source and asset: the coins
-traded and what was paid for them in the source's base asset (dollars, for the exchanges). Prices are never sent. A
-node computes only from the figures the nodes agree on: a figure counts when a majority of the nodes reported it
-identically, and of those a node keeps the ones held by the group of nodes that agreed most often over the round, so
-every node of that group computes from the same data.
+traded and what was paid for them in the source's base asset (dollars, for the exchanges). Prices are never sent.
 
-From the agreed figures, the price of an asset is calculated in one of two ways, depending on the data source:
+A figure here is one exchange's volume and quote volume for one asset and one minute. A node's report of a minute is
+the set of figures it sent. A group is any set of nodes of exactly majority size, 4 of 7 for example. The figures
+that every node of a group reported identically are the figures that group shares.
+
+For a round, a node looks at all groups and takes the one that shares the most figures over the whole round. Between
+groups that share equally many, the one whose shared figures more nodes of the whole cluster hold wins, and then the
+one whose public keys sort first, so the order in which reports arrive does not matter. The round is priced from
+exactly these figures, the chosen set. Any two majorities have a node in common, so when a majority of the nodes hold
+the same data, no group can share more than that data. A bad node or a node with gaps cannot take figures out of it.
+
+A node prices a round only from figures it read itself. It takes its own figures of the chosen set, and the reports of
+the other nodes only decide which of its own figures count. Every node that holds all of the chosen set calculates the
+same price and signs the same transaction. A node that lacks one of the figures does not sign the round and does not
+take that figure from another node. It writes the warning `This node lacks data of the round and does not sign it`. The
+other nodes go on without it, so the round lands while at least a majority of the nodes hold the chosen set. When no
+group shares a figure, the round has no data: an oracle or beam publishes nothing, and a subscription whose heartbeat is
+due still gets its previous price.
+
+An oracle or beam round is chosen once, over all its minutes and assets of one data source. A node that lacks data does
+not sign attempt 1. Attempt 2 starts 40 s after the sync, on every node, and reads the reports again as they stand
+then: a node that was slow in attempt 1 can hold the data now, and the choice is made again. A node that signed
+attempt 1 builds attempt 2 again from a second read. It can lack data in that read, and then it signs nothing more. A
+node that did not sign attempt 1 first asks the chain, and does nothing when the round is already on chain.
+
+From the figures of the chosen set, the price of an asset is calculated in one of two ways, depending on the data
+source:
 
 - **Exchanges and Stellar sources: all dollars over all coins.** Each exchange's dollars and coins are summed over the
   round, and an exchange without dollars or without coins is left aside. The guard then compares each exchange's own
@@ -67,7 +89,13 @@ The node itself converts no currency. Any conversion of an exchange's USDT or US
 exchanges connector, before the nodes exchange the figures: see the
 [exchanges connector README](https://github.com/reflector-network/reflector-exchanges-connector#readme).
 
-Subscriptions use the same calculation over the last minute, where an oracle feed uses its whole round.
+Subscriptions use the same calculation over the last minute, where an oracle feed uses its whole round. A round of
+subscriptions makes one choice for the last minute of all the sides of all its served subscriptions, over all sources,
+so that one transaction is priced from one group. A node that lacks a figure of the chosen set reads the data again
+45, 50 and 55 s after the minute, the same times on every node, and stops as soon as a transaction of the round is on
+chain. Only the price data is read again: the subscriptions stay the ones the round read at its start, as on the other
+nodes. A node that still lacks a figure after the last read builds nothing in that round, neither the notifications nor
+the charge, and takes the notification state from its peers' signed messages.
 
 ### Which subscriptions are served
 
@@ -106,6 +134,10 @@ asset for every round in which it calculates prices, also when it publishes noth
 writes one record for every notification it adds. A node that abstains from a round, or has no trades data at all
 for it, writes none.
 
+An oracle or beam round that goes to attempt 2 writes its records again for the data of the second read. A node that
+lacked data in attempt 1 writes none then, so its first records are those of attempt 2. The last records of a round
+belong to the transaction of attempt 2.
+
 The records go to `logs/combined.log` in the node's home directory at level `info`, with the message text
 `Price trail` (`"msg":"Price trail"`).
 
@@ -133,17 +165,18 @@ A feed record has these fields:
   outliers). `kept all`: no exchange was left out. `left out`: at least one exchange was left out, see `kept`.
   `cannot tell`: the exchanges were too far apart to tell which one is wrong, so none was left out.
 - `exchanges`: one entry per exchange (for forex, per provider; for `volume`, only those with dollars and coins) with
-  the agreed figures of the round: `source`, `volume`, `quoteVolume` and `price` (its own price, `volume` over
+  the figures of the chosen set: `source`, `volume`, `quoteVolume` and `price` (its own price, `volume` over
   `quoteVolume`); for `volume` also `share` (its part of all the coins, in hundredths of a percent: `10000` is 100%),
   `voted` (whether its price counted in the guard's median) and `kept` (whether it is in the sum). What `volume` and
   `quoteVolume` are depends on the source: for the exchanges, the dollars paid and the coins traded; for a Stellar
   source, the amount paid in the source's base asset and the amount of the asset; for forex, made-up amounts that only
   carry the provider's rate.
-- `notAgreed`: the exchanges for which this node read figures with volume in the round that are not in the agreed
-  data, each with `minutes`, the number of such minutes. It is empty when everything this node read was agreed.
+- `notAgreed`: the exchanges for which this node read figures with volume in the round that are not in the data it
+  priced from, each with `minutes`, the number of such minutes. It is empty when everything this node read is in that
+  data.
 
-An asset without agreed figures has `calculated` `0`. An exchange can be in both `exchanges` and `notAgreed`:
-`exchanges` sums the minutes the nodes agreed on, and `notAgreed` counts the others. A Stellar source hands the node
+An asset without figures in the chosen set has `calculated` `0`. An exchange can be in both `exchanges` and `notAgreed`:
+`exchanges` sums the minutes of the chosen set, and `notAgreed` counts the others. A Stellar source hands the node
 one figure per asset without an exchange name, so its record's `exchanges` entry has no `source`, and a `notAgreed`
 entry carries `minutes` only. Why the nodes did not agree on a figure is in the node's debug lines and in its warning
 `Nodes absent from or disagreeing with majority-agreed trades samples`.

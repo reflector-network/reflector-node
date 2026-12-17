@@ -9,7 +9,7 @@ const {
 } = require('@reflector/reflector-shared')
 const container = require('../container')
 const logger = require('../../logger')
-const {getAccount} = require('../../utils')
+const {getAccount, withDeadline} = require('../../utils')
 const {addManager, getManager, removeManager} = require('../subscriptions/subscriptions-data-manager')
 const {makeRequest, loggableHost, maxValidatedBodySize} = require('../../utils/requests-helper')
 const {gatewayRequest} = require('../../utils/gateway-request')
@@ -22,9 +22,15 @@ const SubscriptionProcessor = require('../subscriptions/subscriptions-processor'
 const {checkSyncMessage} = require('../subscriptions/sync-message-size')
 const {roundSyncDelay} = require('../sync-delays')
 const RunnerBase = require('./runner-base')
-const {withPreBuildDeadline} = RunnerBase
+const {withPreBuildDeadline, dataNotHeldCode} = RunnerBase
 
 const subscriptionEventsTimeoutMessage = 'Subscription events load timed out.'
+//a node that lacks data of the round reads it again this long after the round's sync (T + 20 s), so at T + 45, 50 and
+//55 s on every node. The next round starts at T + 80 s: the last read leaves 25 s for the trigger, the charge and the
+//webhooks
+const lackingReadOffsets = [25_000, 30_000, 35_000]
+//how long a look at the chain may take before it counts as "not landed"
+const roundOnChainTimeout = 5_000
 
 /**
  * @typedef {import('../subscriptions/subscriptions-sync-data')} SubscriptionsSyncData
@@ -170,8 +176,11 @@ class SubscriptionsRunner extends RunnerBase {
             //after it resolves, so a read abandoned here does not change the manager when it answers late: the manager
             //keeps the result, and the next tick that asks for the same start ledger applies it. A full reload is
             //exempt from the budget, and the tick that makes one builds nothing (N-1)
-            reads => withPreBuildDeadline(reads, subscriptionEventsTimeoutMessage)
+            reads => withPreBuildDeadline(reads, subscriptionEventsTimeoutMessage),
+            read => this.__readHeldData(read, timestamp, admin, sourceAccount, sorobanRpc)
         )
+        if (actions === false) //a transaction of the round landed while this node read its data again
+            return false
         if (!actions) {
             logger.info({msg: 'Subscriptions reloaded from the contract; this tick builds nothing', ...this.__contractInfo, timestamp})
             return false
@@ -236,6 +245,74 @@ class SubscriptionsRunner extends RunnerBase {
             await this.__buildAndSubmitTransaction(updateTxBuilder, sourceAccount, baseFee, chargeTimestamp, 0)
         }
         return true
+    }
+
+    /**
+     * Reads the round's price data. A node that lacks data of the chosen set writes the warning and reads again at the
+     * times of lackingReadOffsets, the same on every node: its own slow fetch, or a report a peer sent late, can still
+     * give it the data. Before
+     * each later read it looks at the chain, and it stops when a transaction of the round has landed. A transaction this
+     * node builds then could not land anyway: it would carry the sequence number already used
+     * @param {function(): Promise<Map>} read - the read of the round's data
+     * @param {number} timestamp - the round's timestamp
+     * @param {string} admin - the contract's admin account, the source of the round's transactions
+     * @param {Account} sourceAccount - that account as the round read it at its start
+     * @param {string[]} sorobanRpc - soroban rpc urls
+     * @returns {Promise<Map|null>} the data; null when a transaction of the round landed while this node read again
+     * @throws {Error} the last error with the code dataNotHeldCode when no read held the data, and any other read error
+     * at once
+     */
+    async __readHeldData(read, timestamp, admin, sourceAccount, sorobanRpc) {
+        let lastError
+        try {
+            return await read()
+        } catch (err) {
+            if (err?.code !== dataNotHeldCode)
+                throw err
+            this.__warnDataNotHeld(timestamp, err)
+            lastError = err
+        }
+        for (const offset of lackingReadOffsets) {
+            const readTime = timestamp + this.__delay + offset
+            if (readTime < Date.now())
+                continue
+            await new Promise(resolve => setTimeout(resolve, readTime - Date.now()))
+            if (!this.isRunning)
+                break
+            if (await this.__hasRoundLanded(timestamp, admin, sourceAccount, sorobanRpc)) {
+                logger.debug({msg: 'A transaction of the round is on chain; this node does not read its data again', ...this.__contractInfo, timestamp})
+                return null
+            }
+            try {
+                const data = await read()
+                logger.info({msg: 'Subscription data found on a later read', ...this.__contractInfo, timestamp, readTime})
+                return data
+            } catch (err) {
+                if (err?.code !== dataNotHeldCode)
+                    throw err
+                lastError = err
+            }
+        }
+        throw lastError
+    }
+
+    /**
+     * Looks at the admin account for at most roundOnChainTimeout. Its sequence number moves on with every transaction of
+     * the contract, so a number past the one the round read at its start means a transaction of the round landed
+     * @param {number} timestamp - the round's timestamp
+     * @param {string} admin - the contract's admin account
+     * @param {Account} sourceAccount - that account as the round read it at its start
+     * @param {string[]} sorobanRpc - soroban rpc urls
+     * @returns {Promise<boolean>} true only when the account moved on; an error or no answer gives false
+     */
+    async __hasRoundLanded(timestamp, admin, sourceAccount, sorobanRpc) {
+        try {
+            const account = await withDeadline(getAccount(admin, sorobanRpc), roundOnChainTimeout, 'The chain did not answer in time.')
+            return BigInt(account.sequenceNumber()) > BigInt(sourceAccount.sequenceNumber())
+        } catch (err) {
+            logger.debug({msg: 'The chain gave no answer about the round', ...this.__contractInfo, timestamp, reason: err?.message})
+            return false
+        }
     }
 
     /**

@@ -34,8 +34,8 @@ const priceFetchMargin = 45 * 1000
 //connector calls abandoned at that budget, keyed by source and base asset, with when each started and its budget.
 //withDeadline stops the wait but cannot stop the call, so under rate limiting an abandoned call and the next tick's call
 //for the same key piled up. A key whose previous call has not settled is not fetched again:
-//this node loses its own samples for the tick, as a failed fetch does, and still signs what the cluster majority agreed
-//on. A call that never settles would block its key until a restart, so after three of its budgets it
+//this node loses its own samples for the tick, as a failed fetch does, and does not sign the rounds that need them.
+//A call that never settles would block its key until a restart, so after three of its budgets it
 //is given up and the key is fetched again
 const unsettledConnectorCalls = new Map()
 const unsettledCallBudgets = 3
@@ -701,8 +701,8 @@ class TradesManager {
         const {source, baseAsset} = assetsMap
 
         //configured gateways, none usable: no route, so nothing is fetched rather than fetched directly. This only drops
-        //this node's own samples for the tick, exactly as a failed fetch does; what it signs is still decided by the
-        //samples a majority of the cluster reported, so consensus is untouched
+        //this node's own samples for the tick, exactly as a failed fetch does; a node that fetched nothing for a source
+        //lacks the data of the rounds that use it and does not sign them
         if (hasNoGatewayRoute(source)) {
             if (this.__noGatewayRouteWarnedAt !== currentTimestamp) { //once per tick, however many maps the source has
                 this.__noGatewayRouteWarnedAt = currentTimestamp

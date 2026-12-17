@@ -4,7 +4,7 @@ const container = require('../../../src/domain/container')
 const AssetsMap = require('../../../src/domain/prices/assets-map')
 const TradesManager = require('../../../src/domain/prices/trades-manager')
 const {stopTradesManagersAfterEach} = require('../../helpers/stop-trades-managers')
-const {getConcensusData, buildNodeMasks} = require('../../../src/domain/prices/price-manager')
+const {getConcensusData} = require('../../../src/domain/prices/price-manager')
 const {DissentLog, dissentLog, maxTrackedEntries, warnInterval} = require('../../../src/domain/prices/dissent-log')
 const logger = require('../../../src/logger')
 
@@ -133,70 +133,8 @@ function everyMinute(perAsset) {
     return minuteTimestamps.map(() => perAsset)
 }
 
-describe('buildNodeMasks', () => {
-    test('masks are BigInt powers of two and stay distinct past 32 nodes', () => {
-        const pubkeys = makeNodes(40)
-        const masks = buildNodeMasks(pubkeys.map(pubkey => ({pubkey})))
-
-        expect(masks).toHaveLength(40)
-        expect(masks[0].mask).toBe(1n)
-        expect(masks[31].mask).toBe(1n << 31n)
-        expect(masks[32].mask).toBe(1n << 32n)
-        expect(masks[39].mask).toBe(1n << 39n)
-        expect(new Set(masks.map(m => m.mask)).size).toBe(40)
-    })
-
-    test('masks stay exact past 53 nodes, where a Number power of two stops being an integer bit', () => {
-        const pubkeys = makeNodes(60)
-        const masks = buildNodeMasks(pubkeys.map(pubkey => ({pubkey})))
-
-        expect(masks.map(m => m.pubkey)).toEqual(pubkeys)
-        expect(masks[53].mask).toBe(1n << 53n)
-        expect(masks[59].mask).toBe(1n << 59n)
-        //sixty distinct bits OR together into sixty ones exactly
-        expect(masks.reduce((all, {mask}) => all | mask, 0n)).toBe((1n << 60n) - 1n)
-    })
-})
-
-/**
- * @returns {Array<{bestMask: string, occurrences: number, nodes: string}>} every best-mask choice the logger received
- */
-function bestMasks() {
-    return logger.debug.mock.calls
-        .map(call => call[0])
-        .filter(arg => arg && arg.msg === 'Best matching mask found')
-}
-
-describe('getConcensusData agreement tally past 32 and 53 nodes', () => {
-    const assets = [new Asset(2, 'BTC'), new Asset(2, 'ETH'), new Asset(2, 'XLM')]
-
-    test.each([
-        [40, 'node-32', 'node-39'],
-        [60, 'node-33', 'node-55']
-    ])('%i nodes: the sets missing %s and %s stay apart from the full set', async (count, first, second) => {
-        const pubkeys = makeNodes(count)
-        setupContainer(pubkeys, pubkeys[0])
-        //with Number masks every bit past 31 aliases onto a low one and all three sets OR into -1: one tally key, and
-        //the filter would keep every asset. With exact masks the three sets tie at five each, the first one seen (BTC,
-        //without `first`) wins, and ETH, whose set lacks `second` but holds `first`, does not cover it.
-        feed(pubkeys, assets, (pubkey, assetIndex) =>
-            (pubkey === first && assetIndex === 0) || (pubkey === second && assetIndex === 1) ? '1' : String(1000 + assetIndex))
-
-        const result = await getConcensusData(source, baseAsset, assets, oracleTimestamp, timeframe)
-
-        expect(volumes(result)).toEqual(everyMinute([1000n, undefined, 1002n]))
-        expect(bestMasks()).toHaveLength(1)
-        expect(bestMasks()[0].occurrences).toBe(5)
-        expect(bestMasks()[0].nodes.split(', ').sort()).toEqual(pubkeys.filter(p => p !== first))
-        //both report a different volume for an asset this node holds a sample for: mismatched, not missing
-        expect(dissentRecords()).toHaveLength(1)
-        expect(dissentRecords()[0]).toMatchObject({missing: [], mismatched: [first, second], selfDissented: false})
-        expect(warnedMembers()).toEqual([`mismatched:${first}`, `mismatched:${second}`])
-    })
-})
-
 describe('getConcensusData past 32 and 53 assets', () => {
-    test.each([33, 54])('%i assets: a peer differing on the last asset drops only that asset', async (count) => {
+    test.each([33, 54])('%i assets: a peer differing on the last asset does not remove it', async (count) => {
         const manyAssets = Array.from({length: count}, (_, i) => new Asset(2, `A${i}`))
         const pubkeys = makeNodes(5)
         const dissenter = pubkeys[4]
@@ -206,9 +144,8 @@ describe('getConcensusData past 32 and 53 assets', () => {
 
         const result = await getConcensusData(source, baseAsset, manyAssets, oracleTimestamp, timeframe)
 
-        //the full node set agrees on every other asset, so it is the most frequent set, and the last asset's set
-        //(without the dissenter) does not cover it
-        expect(volumes(result)).toEqual(everyMinute(manyAssets.map((_, i) => i === count - 1 ? undefined : BigInt(1000 + i))))
+        //the four other nodes share every asset, the last one included, so a group inside them shares it all
+        expect(volumes(result)).toEqual(everyMinute(manyAssets.map((_, i) => BigInt(1000 + i))))
         expect(dissentRecords()[0]).toMatchObject({missing: [], mismatched: [dissenter], selfDissented: false})
         expect(warnedMembers()).toEqual([`mismatched:${dissenter}`])
     })
@@ -217,7 +154,7 @@ describe('getConcensusData past 32 and 53 assets', () => {
 describe('getConcensusData mask selection', () => {
     const assets = [new Asset(2, 'BTC'), new Asset(2, 'ETH'), new Asset(2, 'XLM')]
 
-    test('an asset one peer disagrees on is dropped when the rest agree on everything else', async () => {
+    test('an asset one peer disagrees on is kept when the other nodes agree on it', async () => {
         const pubkeys = makeNodes(5)
         const [self, , , , dissenter] = pubkeys
         setupContainer(pubkeys, self)
@@ -227,12 +164,12 @@ describe('getConcensusData mask selection', () => {
 
         const result = await getConcensusData(source, baseAsset, assets, oracleTimestamp, timeframe)
 
-        //the full node set agrees on BTC and ETH (ten samples), XLM only without the dissenter (five): XLM does not
-        //cover the most frequent set, so the whole group drops it
-        expect(volumes(result)).toEqual(everyMinute([1000n, 1001n, undefined]))
+        //the four other nodes share all three assets, so a group inside them shares all of them and the choice is not
+        //limited to what the dissenter reported
+        expect(volumes(result)).toEqual(everyMinute([1000n, 1001n, 1002n]))
         for (const timestampData of result) {
-            expect(timestampData.map(assetData => assetData.length)).toEqual([1, 1, 0])
-            for (const assetData of timestampData.slice(0, 2)) {
+            expect(timestampData.map(assetData => assetData.length)).toEqual([1, 1, 1])
+            for (const assetData of timestampData) {
                 //the agreement bookkeeping never leaves the function
                 expect(Object.keys(assetData[0]).sort()).toEqual(['quoteVolume', 'source', 'volume'])
                 expect(assetData[0].source).toBe('binance')
@@ -262,13 +199,13 @@ describe('getConcensusData mask selection', () => {
         expect(warnedMembers()).toEqual([`mismatched:${nodeB}`])
     })
 
-    test('of two incomparable agreement sets only the first one seen survives, and every dissenter is named', async () => {
+    test('of two incomparable agreement sets the group whose public keys sort first wins, and every dissenter is named', async () => {
         const pubkeys = makeNodes(5)
         const [self, nodeB, nodeC, nodeD, nodeE] = pubkeys
         setupContainer(pubkeys, self)
         //two incomparable agreement sets: BTC is agreed by {self, B, C} and ETH by {self, D, E}, both a bare majority
-        //of five, while XLM is agreed by everyone. All three occur five times; the first one seen, BTC's, wins, so ETH
-        //is dropped and XLM, agreed by everyone, covers it.
+        //of five, while XLM is agreed by everyone. The two groups share ten samples each and their holders are the three
+        //nodes; the group whose public keys sort first, BTC's, wins, so ETH is left out and XLM is in.
         feed(pubkeys, assets, (pubkey, assetIndex) => {
             if (assetIndex === 0 && (pubkey === nodeD || pubkey === nodeE))
                 return '111'
@@ -286,21 +223,22 @@ describe('getConcensusData mask selection', () => {
         expect(warnedMembers()).toEqual([nodeB, nodeC, nodeD, nodeE].map(node => `mismatched:${node}`))
     })
 
-    test('a node whose own samples fail the majority keeps only what it agrees on', async () => {
+    test('a node that lacks samples the other nodes share gets ROUND_DATA_NOT_HELD', async () => {
         const pubkeys = makeNodes(5)
         const [, nodeB] = pubkeys
-        //the dissenter itself runs the computation. Its own data is its source of truth: its ETH and XLM samples have
-        //no majority, so it drops them and never takes the other four's values instead. It then differs from its
-        //peers, which keep all three assets, and does not sign their transaction.
+        //the dissenter itself runs the computation. Its own data is its source of truth: the other four share ETH and
+        //XLM with other figures, so it never takes their values instead. It lacks those samples and does not sign.
         setupContainer(pubkeys, nodeB)
         feed(pubkeys, assets, (pubkey, assetIndex) =>
             pubkey === nodeB && assetIndex !== 0 ? '777' : String(1000 + assetIndex))
 
-        const result = await getConcensusData(source, baseAsset, assets, oracleTimestamp, timeframe)
-
-        expect(volumes(result)).toEqual(everyMinute([1000n, undefined, undefined]))
-        for (const timestampData of result)
-            expect(timestampData.map(assetData => assetData.length)).toEqual([1, 0, 0])
+        await expect(getConcensusData(source, baseAsset, assets, oracleTimestamp, timeframe)).rejects.toMatchObject({
+            code: 'ROUND_DATA_NOT_HELD',
+            lacking: 10,
+            byExchange: {binance: 10},
+            minutes: minuteTimestamps
+        })
+        //the dissent is logged before the error
         //from this node's side every peer disagrees with its own ETH and XLM samples
         expect(dissentRecords()[0]).toMatchObject({missing: [], mismatched: pubkeys.filter(p => p !== nodeB), selfDissented: false})
     })
@@ -318,19 +256,6 @@ describe('getConcensusData mask selection', () => {
         expect(traces[0].nodes).toEqual(pubkeys)
     })
 
-    test('a 40-node cluster agrees without mask aliasing', async () => {
-        const pubkeys = makeNodes(40)
-        setupContainer(pubkeys, pubkeys[0])
-        //nodes at index 32 and above must set their own bits, not alias onto index 0 and up
-        feed(pubkeys, [assets[0]], () => '4200')
-
-        const result = await getConcensusData(source, baseAsset, [assets[0]], oracleTimestamp, timeframe)
-
-        expect(volumes(result)).toEqual(everyMinute([4200n]))
-        //everyone agreed on everything: nothing to report, at warn or at debug
-        expect(dissenterReports()).toHaveLength(0)
-        expect(dissentRecords()).toHaveLength(0)
-    })
 })
 
 describe('the dissent warning is rate-limited per member', () => {
