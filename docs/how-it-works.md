@@ -192,13 +192,14 @@ A subscription record has these fields:
   `{"fixed": true, "asset": ...}`, its price being 1. Any other side has the fields `asset`, `source`, `rule`,
   `price`, `median`, `guard`, `exchanges` and `notAgreed` of a feed record, over the last minute.
 
-For the exchanges source, a record can be read beside the exchanges connector's `Dollar conversion` lines, which
-count time differently. A record's `timestamp` is in milliseconds and is the end of the window it covers. A line's
-`ts` is in seconds and is the start of a candle's minute. The node files each candle under the minute it ends, one
-minute after its `ts`. So a feed record with `timestamp` T and a five-minute timeframe is explained by the lines with
-`ts` from `T/1000 - 300` to `T/1000 - 60`, and the line with `ts` `T/1000` belongs to the next round. With another
-timeframe, 300 is that timeframe in seconds. A subscription record with `timestamp` T is explained by one line, the
-one with `ts` `T/1000 - 60`. For example, a five-minute feed record with `timestamp` `1796126400000` (12:00 UTC) is
-explained by the five lines with `ts` `1796126100` (11:55) to `1796126340` (11:59), and the line with `ts`
-`1796126400` (12:00) belongs to the record of `1796126700000`. A subscription record with `timestamp`
-`1796126400000` is explained by the line with `ts` `1796126340`.
+For the exchanges source, a record can be read beside the exchanges connector's `Dollar conversion` lines, which count
+time differently. Each fetch of the exchanges source asks for the last five minutes, so a minute's line is written by
+up to five fetches, one in each of five minutes. A record's `timestamp` is in milliseconds and is the end of the
+window it covers. A line's `ts` is in seconds and is the start of a candle's minute. The node files each candle under
+the minute it ends, one minute after its `ts`. So a feed record with `timestamp` T and a five-minute timeframe is
+explained by the lines with `ts` from `T/1000 - 300` to `T/1000 - 60`, and the line with `ts` `T/1000` belongs to the
+next round. With another timeframe, 300 is that timeframe in seconds. A subscription record with `timestamp` T is
+explained by one line, the one with `ts` `T/1000 - 60`. For example, a five-minute feed record with `timestamp`
+`1796126400000` (12:00 UTC) is explained by the five lines with `ts` `1796126100` (11:55) to `1796126340` (11:59), and
+the line with `ts` `1796126400` (12:00) belongs to the record of `1796126700000`. A subscription record with
+`timestamp` `1796126400000` is explained by the line with `ts` `1796126340`.

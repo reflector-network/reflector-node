@@ -8,6 +8,7 @@
 
 const container = require('../container')
 const logger = require('../../logger')
+const AssetsMap = require('./assets-map')
 
 const minute = 60 * 1000
 const maxKeysPerNode = 32 //distinct cache keys one node may hold; a legitimate cluster uses a handful
@@ -41,6 +42,13 @@ const maxRetentionHeartbeat = 7 * 24 * 60 * 60 * 1000
 function getRetentionHeartbeat() {
     const heartbeat = Number(container.settingsManager.getPriceHeartbeat())
     return Number.isFinite(heartbeat) && heartbeat > 0 ? Math.min(heartbeat, maxRetentionHeartbeat) : defaultPriceHeartbeat
+}
+
+/**
+ * @returns {number} how many minutes of one key the cache keeps at the current heartbeat
+ */
+function getRetentionMinutes() {
+    return Math.max(1, Math.floor(getRetentionHeartbeat() / minute))
 }
 
 /**
@@ -235,7 +243,7 @@ class NodeTradesCache {
         if (newest === undefined || timestamp > newest)
             this.__newestTimestamps.set(key, timestamp)
 
-        const maxEntries = Math.max(1, Math.floor(getRetentionHeartbeat() / minute))
+        const maxEntries = getRetentionMinutes()
         const timestamps = this.__getSortedTimestamps(key)
         //drop everything outside the heartbeat window, so one stale entry cannot occupy a slot indefinitely
         const windowStart = timestamps[timestamps.length - 1] - (maxEntries * minute)
@@ -258,6 +266,64 @@ class NodeTradesCache {
 
         this.__enforceByteBudget()
         return cacheItem
+    }
+
+    /**
+     * Completes a minute this cache holds with figures from a later fetch of the same minute. A sample with volume is
+     * never changed or removed: a held sample without volume, and an exchange the held minute lacks, take the new
+     * figures when they have volume, and an asset only the new map has is added after the held ones. Assets are
+     * matched by code and exchanges by name, never by position. The held item and its assets map are not changed: the
+     * completed item is built new and stored the way push stores it, so the byte count and the trimming stay right.
+     * @param {string} key - key
+     * @param {AssetsMap} assetsMap - assets map of the new figures
+     * @param {number} timestamp - timestamp
+     * @param {TimestampTradeData} trades - the new figures
+     * @returns {TradesDataItem|null} the completed item; null, with nothing stored, when the minute is not held, nothing
+     * was missing or nothing new came
+     */
+    fillGaps(key, assetsMap, timestamp, trades) {
+        const held = this.__trades.get(key)?.get(timestamp)
+        if (!held)
+            return null
+        const incoming = new TradesDataItem(assetsMap, trades)
+        const hasVolume = entry => entry.volume > 0n
+        let changed = false
+
+        const mergedAssets = [...held.assetsMap.assets]
+        const mergedTrades = held.trades.map(row => row.map(entry => ({...entry})))
+        for (let i = 0; i < assetsMap.assets.length; i++) {
+            const asset = assetsMap.assets[i]
+            const newRow = incoming.trades[i]
+            if (!asset || !Array.isArray(newRow))
+                continue
+            const heldInfo = held.assetsMap.getAssetInfo(asset.code)
+            if (!heldInfo) {
+                const figures = newRow.filter(hasVolume)
+                if (figures.length === 0)
+                    continue
+                mergedAssets.push(asset)
+                mergedTrades.push(figures.map(entry => ({...entry})))
+                changed = true
+                continue
+            }
+            const row = mergedTrades[heldInfo.index]
+            for (const entry of newRow) {
+                if (!hasVolume(entry))
+                    continue
+                const heldEntry = row.find(e => e.source === entry.source)
+                if (!heldEntry) {
+                    row.push({...entry})
+                    changed = true
+                } else if (!hasVolume(heldEntry)) {
+                    heldEntry.volume = entry.volume
+                    heldEntry.quoteVolume = entry.quoteVolume
+                    changed = true
+                }
+            }
+        }
+        if (!changed)
+            return null
+        return this.push(key, new AssetsMap(held.assetsMap.source, held.assetsMap.baseAsset, mergedAssets), timestamp, mergedTrades)
     }
 
     /**
@@ -442,6 +508,18 @@ class Trades {
     }
 
     /**
+     * @param {string} pubkey - node pubkey
+     * @param {string} tradesKey - key
+     * @param {AssetsMap} assetsMap - assets map of the new figures
+     * @param {number} timestamp - timestamp
+     * @param {TimestampTradeData} trades - the new figures
+     * @returns {TradesDataItem|null} the completed item, null when nothing was missing
+     */
+    fillGaps(pubkey, tradesKey, assetsMap, timestamp, trades) {
+        return this.__trades.get(pubkey)?.fillGaps(tradesKey, assetsMap, timestamp, trades) ?? null
+    }
+
+    /**
      * @param {string} key - key
      * @param {number} timestamp - timestamp
      * @param {string[]} assets - assets
@@ -561,5 +639,6 @@ class Trades {
 
 module.exports = Trades
 module.exports.getRetentionHeartbeat = getRetentionHeartbeat
+module.exports.getRetentionMinutes = getRetentionMinutes
 module.exports.estimateItemBytes = estimateItemBytes
 module.exports.maxPeerCacheBytes = maxPeerCacheBytes

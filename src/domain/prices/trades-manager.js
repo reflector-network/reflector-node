@@ -11,7 +11,7 @@ const {runWithContext} = require('../../async-storage')
 const {withDeadline} = require('../../utils')
 const {priceSyncDelay} = require('../sync-delays')
 const TradesCache = require('./trades-cache')
-const {getRetentionHeartbeat} = require('./trades-cache')
+const {getRetentionHeartbeat, getRetentionMinutes} = require('./trades-cache')
 const AssetsMap = require('./assets-map')
 const fetchRecords = require('./fetch-records')
 const {validatePriceSyncItem, getSyncWindow, getMaxSyncTimestamps, maxSyncKeys} = require('./price-sync-validator')
@@ -22,6 +22,12 @@ const {countRefusal, retainPeers} = require('../nodes/peer-refusals')
 
 const cacheSize = 15
 const minute = 60 * 1000
+//An exchanges fetch asks for this many minutes, so a minute whose exchange request failed is asked for again by the
+//next fetches and its gap is filled. 5 is the longest usual round, and one candle request returns them all, so the
+//number of requests does not grow. Other sources ask for the minutes they miss, because a Stellar pool snapshot
+//exists only at its moment and the forex connector fills only the newest minute
+const exchangesSource = 'exchanges'
+const exchangesFetchMinutes = 5
 //a peer is sent the price backfill at most once in this time, and not while its socket holds more than the limit unsent
 const backfillInterval = minute
 const maxBackfillUnsentBytes = 4 * 1024 * 1024
@@ -714,13 +720,18 @@ class TradesManager {
         const key = formatSourceAssetKey(source, baseAsset)
         const lastTimestamp = this.__trades.getLastTimestamp(key)
 
-        const count = getSampleSize(lastTimestamp, currentTimestamp)
+        const missingCount = getSampleSize(lastTimestamp, currentTimestamp)
         //if count is greater than 0, then we need to load volumes
-        if (count === 0) {
+        if (missingCount === 0) {
             logger.trace({msg: 'Skipping trades loading', source, baseAsset: baseAsset.toString(), tradesTimestamp, lastTimestamp, currentTimestamp})
             return
         }
 
+        //the cache keeps only so many minutes: a minute it would drop at once is not asked for, so it is not stored,
+        //dropped and sent again with every fetch
+        const count = source === exchangesSource
+            ? Math.min(Math.max(missingCount, exchangesFetchMinutes), getRetentionMinutes())
+            : missingCount
         const from = tradesTimestamp - ((count - 1) * minute)
         logger.trace({msg: 'Loading trades data for source', source, baseAsset: baseAsset.toString(), currentTimestamp, tradesTimestamp, from, count})
 
@@ -738,26 +749,32 @@ class TradesManager {
         if (priceData.length !== count)
             logger.warn({msg: 'Data source returned an unexpected number of rows', source, expected: count, received: priceData.length})
 
+        //rows are dated backward from the current minute. When their number is not the one asked for, the dates of the
+        //older rows are not certain, so nothing already held is completed from them
+        const canFill = priceData.length === count
+        const pubkey = container.settingsManager.appConfig.publicKey
+        //the minutes to send, oldest first: a completed minute must not reach a peer after the newest one, because the
+        //round that waits for the newest minute reads the older ones once it is there, and the frames of a long
+        //message go out in this order
+        const sendItems = []
         //iterate over the data from the current node, starting from the latest timestamp
         let currentIterationTimestamp = currentTimestamp
-        //broadcast items
-        const broadcastItems = new Map([[key, new Map()]])
-        const pubkey = container.settingsManager.appConfig.publicKey
-        //push volumes to the cache
         for (let j = priceData.length - 1; j >= 0; j--) {
             const currentTimestampData = priceData[j]
-            //push the data to verified data
-            const tradeDataItem = this.__trades.push(
-                pubkey,
-                key,
-                assetsMap,
-                currentIterationTimestamp,
-                currentTimestampData
-            )
-            this.__getOrAddTimestampSync(key, currentIterationTimestamp).add(pubkey)
-            broadcastItems.get(key).set(currentIterationTimestamp, tradeDataItem)
+            let tradeDataItem = null
+            if (currentIterationTimestamp > lastTimestamp || (canFill && !this.__trades.hasData(pubkey, key, currentIterationTimestamp))) {
+                //a new minute: push the data to verified data
+                tradeDataItem = this.__trades.push(pubkey, key, assetsMap, currentIterationTimestamp, currentTimestampData)
+                this.__getOrAddTimestampSync(key, currentIterationTimestamp).add(pubkey)
+            } else if (canFill) {
+                //a held minute is only completed, and its sync entry was resolved when the minute was first loaded
+                tradeDataItem = this.__trades.fillGaps(pubkey, key, assetsMap, currentIterationTimestamp, currentTimestampData)
+            }
+            if (tradeDataItem)
+                sendItems.unshift([currentIterationTimestamp, tradeDataItem])
             currentIterationTimestamp = currentIterationTimestamp - minute
         }
+        const broadcastItems = new Map([[key, new Map(sendItems)]])
         //broadcast the data, in frames under the peer cap: a fresh cache sends 15 minutes of a map at once
         for (const message of getPriceSyncMessages(broadcastItems))
             nodesManager.broadcast(message)

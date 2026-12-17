@@ -467,11 +467,10 @@ async function getRoundData(requests, reports = []) {
         const missing = new Set()
         const mismatched = new Set()
 
-        //get trades data for the minutes of the round
-        let currentTimestamp = timestamp - timeframe
-        while (currentTimestamp < timestamp) {
-            currentTimestamp += minute
-
+        //get trades data for the minutes of the round, the newest first. Only the newest minute can still be waiting for
+        //the other nodes, and the fills of the older minutes travel with it, so they are read once it has arrived. Nothing
+        //that is returned or logged depends on this order
+        for (let currentTimestamp = timestamp; currentTimestamp > timestamp - timeframe; currentTimestamp -= minute) {
             const tradesData = await tradesManager.getTradesData(source, base, assets, currentTimestamp)
 
             //log only: what this node holds for the minute is counted before any of the skips below
