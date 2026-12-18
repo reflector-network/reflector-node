@@ -46,7 +46,7 @@ Where:
   (`https://orchestrator.reflector.network`). `http://` and `ws://` are accepted for a local or staging cluster;
   to any host but this machine they are logged as a warning at boot, because the orchestrator is authenticated by TLS
   alone and it sends the node the cluster secret. Any other scheme stops the node at boot. Prefer `https://` with no path: the Docker image derives promtail's log push URL from this value
-  (mapping `wss://` to `https://` and keeping any path)
+  (mapping `wss://` to `https://`, keeping any path and leaving out trailing slashes)
 - `handshakeTimeout` (number) - [optional] timeout to drop hanging incoming node connections
 - `clusterConfigHash` - no longer read. A node takes a cluster config only when it carries the approval of its own
   operator, by the node's own key, next to the approvals of a majority of the node set the node holds (for a node with no config: of the config's own node set) — see
@@ -395,11 +395,21 @@ the node it names, and a nonce that only moves forward per request type and sign
 
 ### What the log files hold
 
-The node keeps the live `combined.log` and 20 rotated files of 2 MB each. A production node writes about 16 MB of log an
-hour, so these files reach back about two and a half hours. A download in Server logs holds its file whole: the node
-sends up to 3 MiB, which a rotated file stays under. Of a larger file it sends only the newest lines, and the dashboard
-says so; the complete files are in `logs/` in the node's home directory. Older lines exist only where the container's
-promtail has shipped them.
+The node keeps the live `combined.log` and 5 rotated files of 20 MB each. A node writes about 15 to 19 MB of log an
+hour, so one file holds about an hour and the files reach back about 6 hours. `error.log` and `metrics.log` keep 20
+rotated files of 2 MB each. A download in Server logs holds the newest lines of a file, up to 3 MiB: about 10 minutes of
+`combined.log`. When a file is cut, the dashboard says so; the complete files are in `logs/` in the node's home
+directory. Older lines exist only where the container's promtail has shipped them.
+
+Promtail follows `combined.log` and keeps trying to send a batch for about 2 hours. When the orchestrator or the node's
+connection is down, the lines wait in the file and are shipped once the connection is back, for an outage of up to about
+1 hour, or up to about 2 hours when it starts just after the file rotated.
+
+A log file that cannot be written, on a full disk for example, does not stop the node: the file's lines are dropped
+until it can be opened again, which the node tries at most once a minute, and then the node writes a warning with the
+number of dropped lines. The node checks the free space of the disk that holds its home directory at start and every
+10 minutes, and while it is below 500 MB it reports it to the dashboard as an issue of the node: the logs can take up to
+about 285 MB, and an update needs room for the new image.
 
 `logs/metrics/metrics.log` holds one record a minute, with each gateway's request counts, timings and status codes per
 exchange path and per webhook host, and the number of errors. It never holds a webhook path, query or fragment, or an

@@ -333,4 +333,41 @@ describe('LOG_FILE_REQUEST answer size', () => {
     test('a small log is answered whole', () => {
         expect(handler.handle({}, relayGet(own, 'logs/combined.log', {}, {logFileName: 'combined.log'}))).toEqual({logFile: 'line 1\nline 2', truncated: false})
     })
+
+    test('a 20 MB log answers its newest whole lines and reads at most 3 MiB of it', () => {
+        const lines = logLines(170_000)
+        const file = path.join(home, 'logs', 'combined.log')
+        fs.writeFileSync(file, lines.join('\n') + '\n')
+        expect(fs.statSync(file).size).toBeGreaterThan(19 * 1024 * 1024)
+        const wholeReads = jest.spyOn(fs, 'readFileSync')
+        const partReads = jest.spyOn(fs, 'readSync')
+        let answer
+        try {
+            answer = handler.handle({}, relayGet(own, 'logs/combined.log', {}, {logFileName: 'combined.log'}))
+            expect(wholeReads.mock.calls.filter(([target]) => String(target).startsWith(`${home}/logs/`))).toHaveLength(0)
+            const bytesRead = partReads.mock.results.reduce((sum, result) => sum + (result.type === 'return' ? result.value : 0), 0)
+            expect(bytesRead).toBeLessThanOrEqual(budget)
+        } finally {
+            wholeReads.mockRestore()
+            partReads.mockRestore()
+        }
+        const {logFile, truncated} = answer
+        expect(truncated).toBe(true)
+        expect(Buffer.byteLength(JSON.stringify(logFile))).toBeLessThanOrEqual(budget)
+        expect(logFile.endsWith(lines[lines.length - 1])).toBe(true)
+        expect(lines).toContain(logFile.split('\n')[0])
+    })
+
+    test('a cut inside a multi-byte character, in a window with no newline, leaves no broken character', () => {
+        //one line of 3.5 MiB of three-byte characters after a one-byte prefix: the 3 MiB window starts inside a character
+        const euros = '\u20ac'.repeat(Math.ceil(3.5 * 1024 * 1024 / 3))
+        fs.writeFileSync(path.join(home, 'logs', 'combined.log'), 'p' + euros)
+        expect((1 + Buffer.byteLength(euros) - budget) % 3).not.toBe(0)
+
+        const {logFile, truncated} = handler.handle({}, relayGet(own, 'logs/combined.log', {}, {logFileName: 'combined.log'}))
+
+        expect(truncated).toBe(true)
+        expect(logFile.includes('\ufffd')).toBe(false)
+        expect(/^\u20ac+$/.test(logFile)).toBe(true)
+    })
 })

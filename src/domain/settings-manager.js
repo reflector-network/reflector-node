@@ -14,6 +14,7 @@ const nodesManager = require('./nodes/nodes-manager')
 const container = require('./container')
 const dataSourceManager = require('./data-sources-manager')
 const gatewayModes = require('./gateway-modes')
+const diskSpace = require('./disk-space')
 const statisticsManager = require('./statistics-manager')
 const {defaultDecimals} = require('./default-values')
 const {hasOwnApproval} = require('./own-approval')
@@ -699,6 +700,7 @@ class SettingsManager {
         //a copy: the data source manager's own list must not grow by one entry per statistics request
         const connectionIssues = [...(dataSourceManager.issues || [])]
         connectionIssues.push(...gatewayModes.getIssues())
+        connectionIssues.push(...diskSpace.getIssues())
         //configured but none usable stops webhooks and exchanges fetches on this node; the orchestrator alerts the
         //operator on connection issues, so the state is reported there rather than only in the log
         if (Array.isArray(this.gateways?.urls) && this.gateways.urls.length === 0)

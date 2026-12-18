@@ -470,6 +470,16 @@ describe('SettingsManager.statistics reports unusable gateways', () => {
         }
     })
 
+    test('a low disk space issue is listed among the connection issues', () => {
+        const diskSpace = require('../../src/domain/disk-space')
+        const spy = jest.spyOn(diskSpace, 'getIssues').mockReturnValue(['Low disk space: 320 MB free on the node\'s home disk'])
+        try {
+            expect(statisticsWith(['https://gw.example.com']).connectionIssues).toEqual(['Low disk space: 320 MB free on the node\'s home disk'])
+        } finally {
+            spy.mockRestore()
+        }
+    })
+
     test('a manager that has not applied gateways yet reports nothing about them', () => {
         const manager = makeGatewayManager()
         expect(manager.statistics.connectionIssues).toEqual([])

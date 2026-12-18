@@ -9,6 +9,14 @@ positions:
 clients:
   - url: __ORCHESTRATOR_URL__/loki-proxy/loki/api/v1/push
     bearer_token_file: /reflector-node/app/home/promtail/token
+    #a batch that fails (orchestrator or connection down) is sent again: 38 tries with 37 waits between them (no wait
+    #after the last try). The wait range doubles from 500 ms - 1 s, and from the 10th wait on each wait is 4 min 16 s
+    #to 5 min: 2 h 4 min at the shortest, 2 h 29 min at the longest, what two 20 MB combined.log files hold. A batch
+    #that still fails after the last try is dropped
+    backoff_config:
+      min_period: 500ms
+      max_period: 5m
+      max_retries: 38
 
 scrape_configs:
   - job_name: reflector-node

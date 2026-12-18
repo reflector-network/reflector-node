@@ -14,6 +14,9 @@ jest.mock('rotating-file-stream', () => ({
             chunks: [],
             write(chunk) {
                 sink.chunks.push(chunk.toString())
+            },
+            on() {
+                return sink
             }
         }
         mockSinks.push(sink)

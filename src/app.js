@@ -1,4 +1,5 @@
 const logger = require('./logger')
+const diskSpace = require('./domain/disk-space')
 
 /**
  * @typedef {import('./domain/container')} Container
@@ -17,6 +18,8 @@ async function init(container) {
         logger.info('Closing ws server.')
 
         container.webSocketServer?.close()
+
+        diskSpace.stop()
 
         process.exit(code)
 
@@ -49,6 +52,7 @@ async function init(container) {
 
 
         await container.settingsManager.init()
+        diskSpace.start(container.homeDir)
         container.webSocketServer.init()
 
         container.app = {shutdown}
