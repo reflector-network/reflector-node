@@ -8,7 +8,7 @@ jest.mock('../../../src/utils', () => ({
     getAccount: jest.fn(() => Promise.resolve({}))
 }))
 jest.mock('../../../src/domain/statistics-manager', () => ({setLastOracleData: jest.fn()}))
-jest.mock('../../../src/domain/prices/price-manager', () => ({getPricesForContract: jest.fn(async () => [100n])}))
+jest.mock('../../../src/domain/prices/price-manager', () => ({getPricesForContract: jest.fn(async () => ({prices: [100n], trail: []}))}))
 
 const {ContractTypes, getOracleContractState} = require('@reflector/reflector-shared')
 const container = require('../../../src/domain/container')

@@ -1,8 +1,9 @@
-const {normalizeTimestamp, Asset, AssetType, ContractTypes, hasMajority, compareStrings} = require('@reflector/reflector-shared')
+const {normalizeTimestamp, ContractTypes, hasMajority, compareStrings} = require('@reflector/reflector-shared')
 const dataSourcesManager = require('../data-sources-manager')
 const logger = require('../../logger')
 const container = require('../container')
 const {getAllSubscriptions} = require('../subscriptions/subscriptions-data-manager')
+const {getServedAssets, resolveSide} = require('../subscriptions/served-assets')
 const nodesManager = require('../nodes/nodes-manager')
 const MessageTypes = require('../../ws-server/handlers/message-types')
 const wsConstants = require('../../ws-server/contstants')
@@ -10,14 +11,26 @@ const {runWithContext} = require('../../async-storage')
 const {withDeadline} = require('../../utils')
 const {priceSyncDelay} = require('../sync-delays')
 const TradesCache = require('./trades-cache')
-const {getRetentionHeartbeat} = require('./trades-cache')
+const {getRetentionHeartbeat, getRetentionMinutes} = require('./trades-cache')
 const AssetsMap = require('./assets-map')
+const fetchRecords = require('./fetch-records')
 const {validatePriceSyncItem, getSyncWindow, getMaxSyncTimestamps, maxSyncKeys} = require('./price-sync-validator')
+const {getConfigSyncSources, formatSourceAssetKey} = require('./sync-sources')
+const {countRefusal, retainPeers} = require('../nodes/peer-refusals')
 
 //TODO: implement timestamp manager, to avoid confusion with the timestamps
 
 const cacheSize = 15
 const minute = 60 * 1000
+//An exchanges fetch asks for this many minutes, so a minute whose exchange request failed is asked for again by the
+//next fetches and its gap is filled. 5 is the longest usual round, and one candle request returns them all, so the
+//number of requests does not grow. Other sources ask for the minutes they miss, because a Stellar pool snapshot
+//exists only at its moment and the forex connector fills only the newest minute
+const exchangesSource = 'exchanges'
+const exchangesFetchMinutes = 5
+//a peer is sent the price backfill at most once in this time, and not while its socket holds more than the limit unsent
+const backfillInterval = minute
+const maxBackfillUnsentBytes = 4 * 1024 * 1024
 //outer budget for one connector call. Each connector bounds a single provider request (3 tries of 10 s plus
 //back-off); only reflector-exchanges-connector (2.1.1 and later) also bounds the whole call, at 45 s by default. A
 //connector call may still outlast its own limits, and __loadDataForAssetMap only queues the next tick behind a pending
@@ -27,8 +40,8 @@ const priceFetchMargin = 45 * 1000
 //connector calls abandoned at that budget, keyed by source and base asset, with when each started and its budget.
 //withDeadline stops the wait but cannot stop the call, so under rate limiting an abandoned call and the next tick's call
 //for the same key piled up. A key whose previous call has not settled is not fetched again:
-//this node loses its own samples for the tick, as a failed fetch does, and still signs what the cluster majority agreed
-//on. A call that never settles would block its key until a restart, so after three of its budgets it
+//this node loses its own samples for the tick, as a failed fetch does, and does not sign the rounds that need them.
+//A call that never settles would block its key until a restart, so after three of its budgets it
 //is given up and the key is fetched again
 const unsettledConnectorCalls = new Map()
 const unsettledCallBudgets = 3
@@ -89,11 +102,13 @@ function getSampleSize(lastTimestemp, targetTimestamp) {
 }
 
 /**
- * The outer budget for one connector call. The exchanges connector builds one pair per asset and walks the pairs in
- * batches of batchSize, one batch per batchDelay at best, so a healthy fetch of a large map outlasts any fixed budget;
- * the map has no cap, because every subscription asset joins it. The margin covers market loading and one slow batch
+ * The outer budget for one connector call. The exchanges connector asks each exchange for one market per asset and
+ * walks the requests in batches of batchSize, one batch per batchDelay at best, so a healthy fetch of a large map
+ * outlasts any fixed budget; the map grows with the assets the cluster config lists. From 2.2.0 an exchange's
+ * queue starts with the rate markets its USDT and USDC amounts are converted with, at most two. They are not counted
+ * here: the margin covers them, market loading and one slow batch
  * @param {number} pairs - number of assets requested
- * @param {number} batchSize - pairs per batch, as the node passes it to the connector
+ * @param {number} batchSize - requests per batch, as the node passes it to the connector
  * @param {number} batchDelay - minimum milliseconds per batch, as the node passes it to the connector
  * @returns {number} budget in milliseconds, never below 90 s
  */
@@ -140,9 +155,12 @@ async function loadPriceData(dataSource, baseAsset, assets, from, count) {
     const start = Date.now()
     const requestOptions = normalizePriceDataFetchOptions(dataSource, baseAsset, assets, from, minute / 1000, count)
     //the node's own batching options, not the connector's defaults, decide how long a healthy fetch takes.
-    //reflector-exchanges-connector merges them over its defaults ({...defaultFetchOptions, ...options}, src/index.js
-    //in 2.1.1), so its batchSize 10 / batchDelay 2000 (src/index.js:48) never apply to this node, while its 45 s
-    //deadline does, and its getPairs (src/index.js:70-77) builds exactly one pair per requested asset
+    //reflector-exchanges-connector merges them over its defaults ({...defaultFetchOptions, ...options} in getPriceData,
+    //src/index.js in 2.2.0), so its batchSize 10 / batchDelay 2000 never apply to this node, while its 45 s deadline,
+    //its marketMode 'first' and its conversionSteps 1 do. Its getPairs builds exactly one pair per requested asset,
+    //and with 'first' a pair is one request to an exchange. An exchange gets up to two more, for its USDT and USDC
+    //rate markets, at the head of its queue; the question whether a rate market is tradable goes out beside that
+    //market's candle request and takes no batch slot
     const {batchSize, batchDelay} = requestOptions.options
     const priceFetchTimeout = getPriceFetchTimeout(requestOptions.assets.length, batchSize, batchDelay)
     //an answer after the budget is discarded by withDeadline: the caller has already failed this source for the tick,
@@ -232,22 +250,6 @@ function hasNoGatewayRoute(source) {
     return Array.isArray(urls) && urls.length === 0
 }
 
-const baseExchangesAsset = new Asset(AssetType.OTHER, 'USD')
-const baseStellarAsset = new Asset(AssetType.STELLAR, 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN')
-
-function getSourceDefaultBaseAsset(source) {
-    switch (source) {
-        case 'exchanges':
-        case 'forex':
-            return baseExchangesAsset
-        case 'pubnet':
-        case 'testnet':
-            return baseStellarAsset
-        default:
-            return null
-    }
-}
-
 /**
  * @param {number} timestamp - tick timestamp used to evaluate asset expiry
  * @returns {AssetsMap[]}
@@ -266,21 +268,20 @@ function getAssetsMap(timestamp) {
         addAssetToMap(assetsMap, contract.dataSource, contract.baseAsset, settingsManager.getAssets(contract.contractId, timestamp))
     }
 
-    //push all subscriptions assets to the map
-    for (const subscription of getAllSubscriptions()) {
-
-        const baseAsset = getSourceDefaultBaseAsset(subscription.base.source)
-        const quoteBaseAsset = getSourceDefaultBaseAsset(subscription.quote.source)
-        if (!(baseAsset && quoteBaseAsset)) { //if the source is not supported
-            logger.debug({msg: 'Subscription source base asset(s) not found', subscriptionId: subscription.id.toString()})
-            continue
+    //push the assets of the subscriptions the config serves; the base asset of a source is priced as 1 and never fetched
+    const subscriptions = getAllSubscriptions()
+    if (subscriptions.length) {
+        const servedAssets = getServedAssets(settingsManager.config, source => dataSourcesManager.getNetwork(source))
+        for (const subscription of subscriptions) {
+            const sides = [resolveSide(servedAssets, subscription.base), resolveSide(servedAssets, subscription.quote)]
+            if (sides.includes(null))
+                continue
+            //each side is fetched as the asset the config holds, which getPricesForPair prices the same way
+            for (const {source, asset, baseAsset} of sides) {
+                if (asset !== baseAsset)
+                    addAssetToMap(assetsMap, source, baseAsset, [asset])
+            }
         }
-
-        if (!baseAsset.equals(subscription.base.asset)) //if the base asset is not the same as the default one
-            addAssetToMap(assetsMap, subscription.base.source, baseAsset, [subscription.base.asset])
-
-        if (!quoteBaseAsset.equals(subscription.quote.asset)) //if the quote asset is not the same as the default one
-            addAssetToMap(assetsMap, subscription.quote.source, quoteBaseAsset, [subscription.quote.asset])
     }
     return Array.from(assetsMap.values())
 }
@@ -302,8 +303,17 @@ function addAssetToMap(assetsMap, source, baseAsset, assets) {
     am.push(assets.filter(a => a !== null)) //can contain null assets, if they are expired
 }
 
-function formatSourceAssetKey(source, baseAsset) {
-    return `${source}_${baseAsset.code}`
+/**
+ * Writes the fetch record of a price runner tick for the key of an assets map. A load without a tick writes none. Never
+ * throws: the store catches its own failures, and this runs on the fetch path
+ * @param {AssetsMap} assetsMap - the assets map of the load
+ * @param {number} [tick] - the price runner's tick, in milliseconds
+ * @param {'ok'|'failed'|'skipped'} outcome - how the load of the tick went
+ * @param {number} [duration] - milliseconds from the start of the load, or of the tick's wait before it, until it settled
+ */
+function recordFetch(assetsMap, tick, outcome, duration) {
+    if (tick !== undefined)
+        fetchRecords.add(assetsMap, tick, outcome, duration)
 }
 
 /**
@@ -513,6 +523,15 @@ class TradesManager {
     __trades = new TradesCache()
 
     /**
+     * When a backfill last went to each peer, and when the "too much unsent data" warning was last written for it
+     * @type {Map<string, number>}
+     * @private
+     */
+    __backfillSentAt = new Map()
+
+    __backfillWarnedAt = new Map()
+
+    /**
      * @type {Map<number, Map<string, TimestampSyncItem>>}
      */
     __timestamps = new Map()
@@ -525,12 +544,12 @@ class TradesManager {
      */
     addSyncData(pubkey, tradesData) {
         if (!tradesData || typeof tradesData !== 'object' || Array.isArray(tradesData)) {
-            logger.debug({msg: 'Malformed price sync payload', node: pubkey})
+            countRefusal(pubkey, {frames: 1}, {reason: 'payload is not an object'})
             return
         }
         const entries = Object.entries(tradesData)
         if (entries.length > maxSyncKeys) {
-            logger.debug({msg: 'Price sync payload carries too many keys', node: pubkey, keys: entries.length})
+            countRefusal(pubkey, {frames: 1}, {reason: 'payload carries too many keys'})
             return
         }
         const now = Date.now()
@@ -538,10 +557,19 @@ class TradesManager {
         //SettingsManager.setConfig, after it has assigned the config, so the heartbeat is always there to read
         const priceHeartbeat = getRetentionHeartbeat()
         const localKeys = getLocalKeys()
+        //the pairs of the current config at this moment: a config change changes what the next message is checked against
+        const sources = getConfigSyncSources(container.settingsManager.config)
+        this.__trades.setMinKeyCap(sources.size)
         const maxSyncTimestamps = getMaxSyncTimestamps(priceHeartbeat)
         for (const [key, timestampData] of entries) {
-            if (!timestampData || typeof timestampData !== 'object' || Array.isArray(timestampData))
+            if (!sources.has(key)) {
+                countRefusal(pubkey, {keys: 1}, {reason: 'key is not one the current config makes', key})
                 continue
+            }
+            if (!timestampData || typeof timestampData !== 'object' || Array.isArray(timestampData)) {
+                countRefusal(pubkey, {keys: 1}, {reason: 'key data is not an object', key})
+                continue
+            }
             let timestampEntries = Object.entries(timestampData)
             if (timestampEntries.length > maxSyncTimestamps) {
                 //A sender on a longer heartbeat than ours - a config change adopted at different moments - holds more
@@ -554,17 +582,19 @@ class TradesManager {
                     const timestamp = Number(rawTimestamp)
                     return timestamp >= from && timestamp <= to
                 })
-                logger.debug({msg: 'Price sync timestamps outside the window skipped', node: pubkey, key, skipped: timestampEntries.length - inWindow.length})
+                const skipped = timestampEntries.length - inWindow.length
+                if (skipped > 0)
+                    countRefusal(pubkey, {entries: skipped}, {reason: 'timestamp is outside the window', key})
                 timestampEntries = inWindow
             }
             if (timestampEntries.length > maxSyncTimestamps) {
-                logger.debug({msg: 'Price sync payload carries too many timestamps', node: pubkey, key, timestamps: timestampEntries.length})
+                countRefusal(pubkey, {keys: 1}, {reason: 'key carries too many timestamps', key})
                 continue
             }
             for (const [rawTimestamp, data] of timestampEntries) {
                 try {
                     const normalizedTimestamp = Number(rawTimestamp)
-                    const validated = validatePriceSyncItem(key, normalizedTimestamp, data, now, priceHeartbeat)
+                    const validated = validatePriceSyncItem(key, normalizedTimestamp, data, now, priceHeartbeat, sources)
                     this.__trades.push(
                         pubkey,
                         key,
@@ -579,30 +609,47 @@ class TradesManager {
                     //Only a key this node reads gets a sync entry. An entry resolves early only once the current node
                     //has presented its own data for the key, so nothing ever waits on any other key, and registering
                     //one would let a peer arm a timer per fresh key and minute that its own 32-key cache has already
-                    //dropped. A key a peer gossips before the local config lists it gets its sync entry on
-                    //its first read instead of on arrival, and that entry then credits every node already holding the
-                    //minute. An entry that is already open still records the peer when the key is briefly not read -
-                    //a contract removed and re-added, or a key list that failed to build - or it would wait out its
-                    //deadline; that path never opens an entry or arms a timer.
+                    //dropped. Every item here is for a pair of the current config, so a key that is not in the local
+                    //key list means that list failed to build. The key then gets its sync entry on its first read
+                    //instead of on arrival, and that entry credits every node already holding the minute. An entry
+                    //that is already open still records the peer, or it would wait out its deadline; that path never
+                    //opens an entry or arms a timer.
                     if (localKeys.has(key))
                         this.__getOrAddTimestampSync(key, normalizedTimestamp).add(pubkey)
                     else
                         this.__timestamps.get(normalizedTimestamp)?.get(key)?.add(pubkey)
                 } catch (err) {
-                    logger.debug({msg: 'Rejected sync data', node: pubkey, key, lastTimestamp: rawTimestamp, err: err.message})
+                    countRefusal(pubkey, {entries: 1}, {reason: err.message, key, timestamp: rawTimestamp})
                 }
             }
         }
     }
 
     /**
+     * A peer gets a backfill at most once a minute (wall time, never part of a transaction payload), and none while
+     * the socket to it holds more than maxBackfillUnsentBytes unsent.
      * @param {string} pubKey - public key
-     * @returns {void}
+     * @returns {boolean} false when nothing was sent because of that bound
      */
     sendTradesData(pubKey) {
+        const now = Date.now()
+        const last = this.__backfillSentAt.get(pubKey)
+        if (last !== undefined && now - last < backfillInterval)
+            return false
+        const unsent = nodesManager.getUnsentBytes(pubKey)
+        if (unsent > maxBackfillUnsentBytes) {
+            const warnedAt = this.__backfillWarnedAt.get(pubKey)
+            if (warnedAt === undefined || now - warnedAt >= backfillInterval) {
+                this.__backfillWarnedAt.set(pubKey, now)
+                logger.warn({msg: 'Price backfill skipped: the socket to the peer holds too much unsent data', pubkey: pubKey, unsent})
+            }
+            return false
+        }
+        this.__backfillSentAt.set(pubKey, now)
         //a reconnect backfill holds the whole heartbeat window, so it goes out in frames under the peer cap
         for (const message of getPriceSyncMessages(this.__trades.getAll()))
             nodesManager.sendTo(pubKey, message)
+        return true
     }
 
     /**
@@ -651,6 +698,7 @@ class TradesManager {
 
     /**
      * @param {AssetsMap} assetsMap - asset map
+     * @returns {Promise<'no-route'|undefined>} 'no-route' when nothing was fetched for lack of a gateway route
      */
     async loadTradesDataForSource(assetsMap) {
         const {currentTimestamp, tradesTimestamp} = getCurrentTimestampInfo()
@@ -659,26 +707,31 @@ class TradesManager {
         const {source, baseAsset} = assetsMap
 
         //configured gateways, none usable: no route, so nothing is fetched rather than fetched directly. This only drops
-        //this node's own samples for the tick, exactly as a failed fetch does; what it signs is still decided by the
-        //samples a majority of the cluster reported, so consensus is untouched
+        //this node's own samples for the tick, exactly as a failed fetch does; a node that fetched nothing for a source
+        //lacks the data of the rounds that use it and does not sign them
         if (hasNoGatewayRoute(source)) {
             if (this.__noGatewayRouteWarnedAt !== currentTimestamp) { //once per tick, however many maps the source has
                 this.__noGatewayRouteWarnedAt = currentTimestamp
                 logger.warn({msg: 'Gateways are configured but none is usable; exchanges prices are not fetched rather than fetched directly', source, timestamp: currentTimestamp})
             }
-            return
+            return 'no-route' //recorded as a failed fetch of the tick
         }
 
         const key = formatSourceAssetKey(source, baseAsset)
         const lastTimestamp = this.__trades.getLastTimestamp(key)
 
-        const count = getSampleSize(lastTimestamp, currentTimestamp)
+        const missingCount = getSampleSize(lastTimestamp, currentTimestamp)
         //if count is greater than 0, then we need to load volumes
-        if (count === 0) {
+        if (missingCount === 0) {
             logger.trace({msg: 'Skipping trades loading', source, baseAsset: baseAsset.toString(), tradesTimestamp, lastTimestamp, currentTimestamp})
             return
         }
 
+        //the cache keeps only so many minutes: a minute it would drop at once is not asked for, so it is not stored,
+        //dropped and sent again with every fetch
+        const count = source === exchangesSource
+            ? Math.min(Math.max(missingCount, exchangesFetchMinutes), getRetentionMinutes())
+            : missingCount
         const from = tradesTimestamp - ((count - 1) * minute)
         logger.trace({msg: 'Loading trades data for source', source, baseAsset: baseAsset.toString(), currentTimestamp, tradesTimestamp, from, count})
 
@@ -696,26 +749,32 @@ class TradesManager {
         if (priceData.length !== count)
             logger.warn({msg: 'Data source returned an unexpected number of rows', source, expected: count, received: priceData.length})
 
+        //rows are dated backward from the current minute. When their number is not the one asked for, the dates of the
+        //older rows are not certain, so nothing already held is completed from them
+        const canFill = priceData.length === count
+        const pubkey = container.settingsManager.appConfig.publicKey
+        //the minutes to send, oldest first: a completed minute must not reach a peer after the newest one, because the
+        //round that waits for the newest minute reads the older ones once it is there, and the frames of a long
+        //message go out in this order
+        const sendItems = []
         //iterate over the data from the current node, starting from the latest timestamp
         let currentIterationTimestamp = currentTimestamp
-        //broadcast items
-        const broadcastItems = new Map([[key, new Map()]])
-        const pubkey = container.settingsManager.appConfig.publicKey
-        //push volumes to the cache
         for (let j = priceData.length - 1; j >= 0; j--) {
             const currentTimestampData = priceData[j]
-            //push the data to verified data
-            const tradeDataItem = this.__trades.push(
-                pubkey,
-                key,
-                assetsMap,
-                currentIterationTimestamp,
-                currentTimestampData
-            )
-            this.__getOrAddTimestampSync(key, currentIterationTimestamp).add(pubkey)
-            broadcastItems.get(key).set(currentIterationTimestamp, tradeDataItem)
+            let tradeDataItem = null
+            if (currentIterationTimestamp > lastTimestamp || (canFill && !this.__trades.hasData(pubkey, key, currentIterationTimestamp))) {
+                //a new minute: push the data to verified data
+                tradeDataItem = this.__trades.push(pubkey, key, assetsMap, currentIterationTimestamp, currentTimestampData)
+                this.__getOrAddTimestampSync(key, currentIterationTimestamp).add(pubkey)
+            } else if (canFill) {
+                //a held minute is only completed, and its sync entry was resolved when the minute was first loaded
+                tradeDataItem = this.__trades.fillGaps(pubkey, key, assetsMap, currentIterationTimestamp, currentTimestampData)
+            }
+            if (tradeDataItem)
+                sendItems.unshift([currentIterationTimestamp, tradeDataItem])
             currentIterationTimestamp = currentIterationTimestamp - minute
         }
+        const broadcastItems = new Map([[key, new Map(sendItems)]])
         //broadcast the data, in frames under the peer cap: a fresh cache sends 15 minutes of a map at once
         for (const message of getPriceSyncMessages(broadcastItems))
             nodesManager.broadcast(message)
@@ -731,42 +790,68 @@ class TradesManager {
      * @returns {void}
      */
     loadTradesData(timestamp) {
-        const assetsMaps = getAssetsMap(timestamp)
-        for (const assetsMap of assetsMaps.filter(a => a.assets.length > 0))
-            this.__loadDataForAssetMap(assetsMap)
+        const assetsMaps = getAssetsMap(timestamp).filter(a => a.assets.length > 0)
+        fetchRecords.retain(assetsMaps) //a key that is no longer fetched loses its records
+        for (const assetsMap of assetsMaps)
+            this.__loadDataForAssetMap(assetsMap, timestamp)
     }
 
-    __loadDataForAssetMap(assetsMap) {
+    /**
+     * Loads the trades data of an assets map, one load per key at a time: a map that comes while its key loads waits
+     * behind that load, and a newer map takes the place of one already waiting. Every tick gets one fetch record: ok or
+     * failed with the milliseconds counted from its load's start, or from the start of its wait when it waited, or
+     * skipped when it never got a load of its own
+     * @param {AssetsMap} assetsMap - assets map to load
+     * @param {number} [tick] - the price runner's tick, in milliseconds; a call without it writes no record
+     * @param {number} [queuedAt] - when the tick began to wait, in milliseconds; passed only by the load of a waiting tick
+     */
+    __loadDataForAssetMap(assetsMap, tick, queuedAt) {
         const {source, baseAsset} = assetsMap
         const key = formatSourceAssetKey(source, baseAsset)
         try {
             let pendingRequest = this.__pendingTradesRequest.get(key)
             //set new version of asset map
             if (pendingRequest) {
+                //the tick already waiting never gets a load of its own. It is recorded before the newer tick takes its
+                //place, so the catch below can never add a second record for a tick that is queued
+                if (pendingRequest.nextMap)
+                    recordFetch(pendingRequest.nextMap, pendingRequest.nextTick, 'skipped')
                 pendingRequest.nextMap = assetsMap
+                pendingRequest.nextTick = tick
+                pendingRequest.nextQueuedAt = Date.now()
                 return
             }
+            //the load of a waiting tick counts the wait too
+            const startedAt = queuedAt ?? Date.now()
             //register new request
             pendingRequest = {promise: runWithContext(async () => await this.loadTradesDataForSource(assetsMap))}
-            //register catch and finally
+            //register the record, catch and finally
             pendingRequest
                 .promise
-                .catch(err => {
-                    if (err?.skipped) //a key held by an unsettled call: loadPriceData has logged it
-                        return
-                    logger.error({err, msg: 'Error loading prices for source', source: assetsMap.source, baseAsset: assetsMap.baseAsset.toString()})
-                })
+                .then(
+                    result => recordFetch(assetsMap, tick, result === 'no-route' ? 'failed' : 'ok', Date.now() - startedAt),
+                    err => {
+                        if (err?.skipped) { //a key held by an unsettled call: loadPriceData has logged it
+                            recordFetch(assetsMap, tick, 'skipped')
+                            return
+                        }
+                        recordFetch(assetsMap, tick, 'failed', Date.now() - startedAt)
+                        logger.error({err, msg: 'Error loading prices for source', source: assetsMap.source, baseAsset: assetsMap.baseAsset.toString()})
+                    }
+                )
                 .finally(() => {
-                    const {nextMap} = this.__pendingTradesRequest.get(key)
+                    const {nextMap, nextTick, nextQueuedAt} = this.__pendingTradesRequest.get(key)
                     this.__pendingTradesRequest.delete(key)
                     if (nextMap) {
-                        this.__loadDataForAssetMap(nextMap)
+                        //the load belongs to the waiting tick: it records that tick, its wait included
+                        this.__loadDataForAssetMap(nextMap, nextTick, nextQueuedAt)
                     }
                 })
             //set pending request
             this.__pendingTradesRequest.set(key, pendingRequest)
         } catch (err) {
             logger.error({err, msg: 'Error loading trades data for source', source, baseAsset})
+            recordFetch(assetsMap, tick, 'failed', 0)
         }
     }
 
@@ -786,6 +871,7 @@ class TradesManager {
      */
     setNodes(nodes) {
         this.__trades.setNodes(nodes)
+        retainPeers(nodes)
     }
 }
 

@@ -116,9 +116,8 @@ describeWithOrchestrator('control messages: node-orchestrator verifies and relay
     beforeEach(() => {
         relayed.length = 0
         settingsManager = {
-            appConfig: {publicKey: own.publicKey(), trace: false},
-            config: {nodes: new Map([[own.publicKey(), {}], [monitor.publicKey(), {}]])},
-            setTrace: jest.fn()
+            appConfig: {publicKey: own.publicKey()},
+            config: {nodes: new Map([[own.publicKey(), {}], [monitor.publicKey(), {}]])}
         }
         container.settingsManager = settingsManager
     })
@@ -146,28 +145,6 @@ describeWithOrchestrator('control messages: node-orchestrator verifies and relay
         const signedPayload = endpoint + '?' + new URLSearchParams(sortObjectKeys({...query, nonce: n})).toString()
         const res = await fetch(baseUrl + relativeUrl, {
             headers: {'Content-Type': 'application/json', Authorization: `${kp.publicKey()}.${signPayload(kp, signedPayload)}.${n}`}
-        })
-        return {status: res.status, body: await res.json(), signedPayload}
-    }
-
-    /**
-     * A POST as admin-dashboard's postApi sends it: the body, and signed, the body with the nonce and the
-     * route binding of the action
-     * @param {Keypair} kp - signer
-     * @param {string} action - endpoint with its query string
-     * @param {object} data - body
-     * @returns {Promise<{status: number, body: any, signedPayload: object}>}
-     */
-    async function post(kp, action, data) {
-        const n = nextNonce()
-        const [route, query = ''] = action.split('?')
-        const params = Object.fromEntries(new URLSearchParams(query))
-        const binding = route + '?' + new URLSearchParams(sortObjectKeys({...params, nonce: n})).toString()
-        const signedPayload = sortObjectKeys({...data, nonce: n, path: binding})
-        const res = await fetch(baseUrl + action, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json', Authorization: `${kp.publicKey()}.${signPayload(kp, signedPayload)}.${n}`},
-            body: JSON.stringify(data)
         })
         return {status: res.status, body: await res.json(), signedPayload}
     }
@@ -218,33 +195,6 @@ describeWithOrchestrator('control messages: node-orchestrator verifies and relay
         expect(second.body.logFile).toBe('error line')
         expect(second.signedPayload).toBe(`logs/error.log?node=${own.publicKey()}&nonce=${nonce}`)
         expectSameBytes(monitor, second.signedPayload)
-    })
-
-    test('SET_TRACE by this node own key, with logs/trace?node=', async () => {
-        const {status, signedPayload} = await post(own, `logs/trace?node=${own.publicKey()}`, {isTraceEnabled: true})
-
-        expect(status).toBe(200)
-        expect(signedPayload.path).toBe(`logs/trace?node=${own.publicKey()}&nonce=${nonce}`)
-        expectSameBytes(own, signedPayload)
-        expect(settingsManager.setTrace).toHaveBeenCalledWith(true)
-    })
-
-    test('SET_TRACE by this node own key, without a query', async () => {
-        const {status, signedPayload} = await post(own, 'logs/trace', {isTraceEnabled: false})
-
-        expect(status).toBe(200)
-        expect(signedPayload).toEqual({isTraceEnabled: false, nonce, path: `logs/trace?nonce=${nonce}`})
-        expectSameBytes(own, signedPayload)
-        expect(settingsManager.setTrace).toHaveBeenCalledWith(false)
-    })
-
-    test('the monitoring key passes the orchestrator for logs/trace?node= and this node refuses it', async () => {
-        const {status, body, signedPayload} = await post(monitor, `logs/trace?node=${own.publicKey()}`, {isTraceEnabled: true})
-
-        expectSameBytes(monitor, signedPayload) //relayed, so the orchestrator verified it
-        expect(status).toBe(502)
-        expect(body.error).toContain('Only this node key may change its trace setting')
-        expect(settingsManager.setTrace).not.toHaveBeenCalled()
     })
 
     test('a node that is not in this node config is refused even though the orchestrator knows it', async () => {

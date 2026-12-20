@@ -566,7 +566,7 @@ describe('connector fetch budget', () => {
         expect(__getPriceFetchTimeout(100, 1, 1500)).toBe(195_000)
         //three usable gateways: 34 batches
         expect(__getPriceFetchTimeout(100, 3, 1500)).toBe(96_000)
-        //the map has no cap, so the budget keeps growing with it
+        //a config can list any number of assets, so the budget keeps growing with the map
         expect(__getPriceFetchTimeout(60, 1, 1500)).toBe(135_000)
         expect(__getPriceFetchTimeout(200, 1, 1500)).toBe(345_000)
         expect(__getPriceFetchTimeout(1000, 1, 1500)).toBe(1_545_000)

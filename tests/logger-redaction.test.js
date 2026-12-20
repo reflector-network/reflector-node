@@ -11,6 +11,9 @@ jest.mock('rotating-file-stream', () => ({
             chunks: [],
             write(chunk) {
                 sink.chunks.push(chunk.toString())
+            },
+            on() {
+                return sink
             }
         }
         mockSinks.push(sink)
@@ -38,6 +41,11 @@ describe('secrets never reach a log line', () => {
         for (const value of ['plain-secret-1', 'plain-secret-2', 'plain-secret-3', 'plain-secret-4'])
             expect(written).not.toContain(value)
         expect(written).toContain('[redacted]')
+    })
+
+    test('a field named gatewaySigningKey is censored in a log record', () => {
+        logger.info({msg: 'x', gatewaySigningKey: 'plain-signing-value'})
+        expect(combined()).not.toContain('plain-signing-value')
     })
 
     test('an axios error keeps its status and host, and loses its headers, body and full url', () => {

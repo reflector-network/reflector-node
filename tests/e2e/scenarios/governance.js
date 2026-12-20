@@ -59,7 +59,7 @@ function sleepUntil(ctx, time) {
 module.exports = [
     {
         id: 'G1',
-        title: 'Minority votes, then a majority',
+        title: 'A majority applies an update; a node whose operator did not vote follows once they approve',
         requires: () => Promise.resolve(null),
         async run(ctx) {
             const {raw, keys} = await members(ctx)
@@ -72,6 +72,16 @@ module.exports = [
             await flow.vote(ctx, keys[1].keypair, next, {})
             const switchTime = await flow.waitPending(ctx, hash)
             await flow.waitApplied(ctx, hash, switchTime)
+            //the nodes of the two operators who voted follow; any other stays on the config its operator approved
+            const [first, second, ...others] = keys
+            await flow.waitNodesOn(ctx, hash, {pubkeys: [first.pubkey, second.pubkey]})
+            await ctx.sleep(90000) //statistics are polled once a minute
+            const stats = (await ctx.orch.statistics()).nodeStatistics || {}
+            for (const key of others)
+                if (stats[key.pubkey] && stats[key.pubkey].currentConfigHash !== hashOf(raw))
+                    throw new Error(`Node ${short(key.pubkey)} left its config without its operator's approval`)
+            for (const key of others)
+                await flow.approveCurrent(ctx, key.keypair)
             await flow.waitNodesOn(ctx, hash)
         },
         restore: ctx => flow.withdraw(ctx)

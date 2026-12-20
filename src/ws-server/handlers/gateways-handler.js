@@ -3,6 +3,7 @@ const ChannelTypes = require('../channels/channel-types')
 const container = require('../../domain/container')
 const nonceManager = require('../nonce-manager')
 const BaseHandler = require('./base-handler')
+const {parseRouteBinding} = require('./control-message-auth')
 
 function validateMessage(message, getDataFn) {
     if (!message.data)
@@ -34,17 +35,19 @@ class GatewaysGetHandler extends BaseHandler {
     handle(_, message) {
         const getDataFn = () => {
             const {signature, data} = message.data
-            const split = data.payload.split('?')
-            const uri = new URLSearchParams(split.length > 1 ? split[1] : data.payload)
-            const nonce = parseInt(uri.get('nonce'), 10)
+            //the orchestrator signs the route path without its leading slash, then ?, then the sorted query
+            const {path, params} = parseRouteBinding(data.payload)
+            if (path !== 'gateways')
+                throw new Error('Signed request was made for another route')
+            const nonce = parseInt(params.get('nonce'), 10)
             return {signature, nonce, data: data.payload}
         }
         validateMessage(message, getDataFn)
         const {settingsManager} = container
-        const {urls, configuredUrls, challenge} = settingsManager.gateways
+        const {urls, configuredUrls, challenge, signedOnly} = settingsManager.gateways
         //report what was pushed, not the subset that passed validation; `urls` is the routing set, and the ?? keeps
         //this working against a settingsManager stub that predates configuredUrls
-        const reply = {urls: configuredUrls ?? urls, challenge}
+        const reply = {urls: configuredUrls ?? urls, challenge, signedOnly: signedOnly === true}
         //configured but none usable: say so, so the list is not read as an ordinary one - or, after an unreadable
         //gateways.json, as a single blank entry
         if (Array.isArray(urls) && urls.length === 0)
@@ -66,7 +69,7 @@ class GatewaysPostHandler extends BaseHandler {
         }
         validateMessage(message, getDataFn)
         const {settingsManager} = container
-        const gateways = {urls: message.data.data.urls, challenge: message.data.data.challenge}
+        const gateways = {urls: message.data.data.urls, challenge: message.data.data.challenge, signedOnly: message.data.data.signedOnly}
         settingsManager.setGateways(gateways)
     }
 }

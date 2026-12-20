@@ -1,3 +1,5 @@
+const {acceptsSyncSource} = require('./sync-sources')
+
 const minute = 60 * 1000
 const maxSyncKeys = 64 //cache keys accepted from one PRICE_SYNC message
 //No connector puts more than one entry per provider into an asset's row - the exchanges and fx connectors have six
@@ -68,9 +70,10 @@ function validateTrade(value) {
  * @param {any} item - raw `{assetsMap, trades}` entry
  * @param {number} now - local clock reading in milliseconds
  * @param {number} priceHeartbeat - retention window in milliseconds
- * @returns {{assetsMap: {source: *, baseAsset: {type: number, code: string}, assets: Array.<{type: number, code: string}>}, trades: Array.<Array.<object>>}} the item rebuilt with only the fields the cache reads
+ * @param {Map<string, Array<{source: string, type: number, code: string}>>} sources - pairs of the current config
+ * @returns {{assetsMap: {source: string, baseAsset: {type: number, code: string}, assets: Array.<{type: number, code: string}>}, trades: Array.<Array.<object>>}} the item rebuilt with only the fields the cache reads
  */
-function validatePriceSyncItem(key, timestamp, item, now, priceHeartbeat) {
+function validatePriceSyncItem(key, timestamp, item, now, priceHeartbeat, sources) {
     if (timestamp % minute !== 0)
         throw new Error('timestamp is not minute-aligned')
     const syncWindow = getSyncWindow(now, priceHeartbeat)
@@ -80,9 +83,10 @@ function validatePriceSyncItem(key, timestamp, item, now, priceHeartbeat) {
         throw new Error('timestamp is outside the retention window')
     const rawMap = item.assetsMap
     const baseAsset = validateAsset(rawMap.baseAsset)
-    //The key is the identity of the payload, so it has to be exactly what this payload would produce. The source is
-    //otherwise not checked: a peer item is only ever read through the key it is filed under and the codes of its
-    //assets, never through its source, so whatever spells a key is as good as the string that spells it.
+    //An item is kept only for a source and base asset of an oracle or beam of the current config.
+    if (!acceptsSyncSource(sources, rawMap.source, baseAsset))
+        throw new Error('source and base asset are not those of an oracle or beam of the current config')
+    //The key is the identity of the payload, so it has to be exactly what this payload would produce.
     if (key !== `${rawMap.source}_${baseAsset.code}`)
         throw new Error('key does not match the payload')
     //No cap on the number of assets: a map holds the configured and subscribed assets of its source.

@@ -63,7 +63,10 @@ function checkGateways(content) {
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
         return {state: 'unusable', problems: ['gateways.json does not hold an object']}
-    const {urls, challenge} = parsed
+    const {urls, challenge, signedOnly} = parsed
+    //the node refuses a flag that is not a boolean, so the file is unusable whatever its list holds
+    if (signedOnly !== undefined && typeof signedOnly !== 'boolean')
+        return {state: 'unusable', problems: ['signedOnly must be true or false']}
     if (urls === undefined || urls === null || (Array.isArray(urls) && urls.length === 0))
         return {state: 'none', problems: []}
     if (!Array.isArray(urls))

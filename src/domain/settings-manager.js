@@ -13,15 +13,20 @@ const runnerManager = require('./runners/runner-manager')
 const nodesManager = require('./nodes/nodes-manager')
 const container = require('./container')
 const dataSourceManager = require('./data-sources-manager')
+const gatewayModes = require('./gateway-modes')
+const diskSpace = require('./disk-space')
 const statisticsManager = require('./statistics-manager')
-const {defaultDecimals, defaultBaseAssets} = require('./default-values')
+const {defaultDecimals} = require('./default-values')
+const {hasOwnApproval} = require('./own-approval')
 
 const appConfigPath = `${container.homeDir}/app.config.json`
 const gatewaysPath = `${container.homeDir}/gateways.json`
 const clusterConfigPath = `${container.homeDir}/.config.json`
 const clusterPendingConfigPath = `${container.homeDir}/.pending.config.json`
-//runtime state that is not configuration: the trace toggle. It holds nothing secret
+//where earlier releases stored a trace toggle: no longer read, a leftover file only gets a warning at boot
 const statePath = `${container.homeDir}/.state.json`
+//the symbol allowlist of earlier releases: no longer read, a leftover file only gets a warning at boot
+const validSymbolsPath = `${container.homeDir}/valid-symbols.json`
 
 /**
  * @typedef {import('@reflector/reflector-shared').Node} Node
@@ -74,19 +79,27 @@ function getLowestCountedNonce(envelope, nodes) {
 /**
  * A gateways.json whose list is empty or missing is "no gateways configured" whatever its challenge says: nothing could
  * be routed through it, so it cannot be a configuration that failed. Such a file gets a fresh challenge, as a first boot
- * does, rather than being refused and read as configured-but-none-usable. Only a non-empty list can fail.
+ * does, rather than being refused and read as configured-but-none-usable. Only a non-empty list can fail, or an empty
+ * one whose `signedOnly` is not a boolean.
  * @param {any} gatewaysData - parsed gateways.json
  * @returns {any} the data to apply
  */
 function withChallengeWhenUnconfigured(gatewaysData) {
     if (!gatewaysData || typeof gatewaysData !== 'object' || Array.isArray(gatewaysData))
         return gatewaysData //not a gateways object at all; setGateways refuses it
-    const {urls, challenge} = gatewaysData
+    const {urls, challenge, signedOnly} = gatewaysData
     const unconfigured = urls === undefined || urls === null || (Array.isArray(urls) && urls.length === 0)
     if (!unconfigured || (typeof challenge === 'string' && challenge))
         return gatewaysData
-    return {urls: [], challenge: randomUUID()}
+    //the flag stays as it is, so a value setGateways refuses is not dropped on the way
+    return signedOnly === undefined ? {urls: [], challenge: randomUUID()} : {urls: [], challenge: randomUUID(), signedOnly}
 }
+
+/**
+ * Label put in front of the gateway challenge to make the key that signs requests to gateways.
+ * @type {string}
+ */
+const gatewaySigningLabel = 'gateway-signing:'
 
 /**
  * @param {string} gatewayValidationKey - the node's gateway token
@@ -123,7 +136,7 @@ class SettingsManager {
     /**
      * Always an object once init has run. `urls` is the routing set in one of three states - see setGateways;
      * `configuredUrls` is the list as pushed or read from disk, which is what is persisted and reported back
-     * @type {{urls: string[]|null, configuredUrls: string[], challenge: string, gatewayValidationKey: string}}
+     * @type {{urls: string[]|null, configuredUrls: string[], challenge: string, signedOnly: boolean, gatewayValidationKey: string, gatewaySigningKey: string}}
      */
     gateways
 
@@ -134,6 +147,8 @@ class SettingsManager {
 
     async init() {
         this.__restrictHomeDir()
+        if (fs.existsSync(validSymbolsPath))
+            logger.warn({msg: 'valid-symbols.json is no longer read and can be deleted; subscriptions are served for the assets the cluster config lists'})
         //set app config
         if (!fs.existsSync(appConfigPath))
             throw new Error('Config file not found')
@@ -143,7 +158,8 @@ class SettingsManager {
             //shutdown the app if app config is invalid
             throw new Error(`Invalid app config. Issues: ${this.appConfig.issuesString}`)
         }
-        this.__applyStoredTrace()
+        if (fs.existsSync(statePath))
+            logger.warn({msg: '.state.json is no longer read and can be deleted; the node always logs at trace level'})
         await this.setAppConfig(this.appConfig)
 
         //set gateways. Only a missing file means "no gateways configured": a gateways.json that exists belongs to a
@@ -201,8 +217,10 @@ class SettingsManager {
     /**
      * Loads the stored pending update. Unlike the current config, a pending update is re-sent by the orchestrator while it
      * is still open and is verified again on arrival, so one that cannot be used is set aside and the node boots. The
-     * two cases set aside: a torn file, and a pending config equal to the current
-     * one, left when the process stopped between writing the applied config and removing the pending file
+     * three cases set aside: a torn file; a pending config equal to the current one, left when the process stopped
+     * between writing the applied config and removing the pending file; and a stored update that does not carry the
+     * approval of this node's operator, which is removed, because the orchestrator sends an update that is still pending
+     * again
      */
     __loadPendingConfig() {
         if (!fs.existsSync(clusterPendingConfigPath))
@@ -232,6 +250,13 @@ class SettingsManager {
             this.clearPendingConfig()
             return
         }
+        if (this.config && !hasOwnApproval(clusterPendingConfig, this.appConfig.publicKey)) {
+            //stored by an earlier release, or before a node took an update only with its own operator's approval. It is
+            //not damaged, so it is deleted rather than moved aside; the orchestrator sends an update that is still pending
+            logger.warn({msg: 'The stored pending config does not carry the approval of the operator of this node; removing it', hash: clusterPendingConfig.config.getHash()})
+            this.clearPendingConfig()
+            return
+        }
         try {
             //the expiration date is stored beside the envelope (setPendingConfig) and validated again here
             this.setPendingConfig(clusterPendingConfig, null, false, rawPending.expirationDate)
@@ -251,33 +276,6 @@ class SettingsManager {
         this.pendingConfig = null
         this.pendingExpirationDate = null
         fs.renameSync(clusterPendingConfigPath, `${clusterPendingConfigPath}.corrupt`)
-    }
-
-    /**
-     * Applies the trace toggle and stores it in the state file. app.config.json holds the node seed and is never
-     * rewritten by the node
-     * @param {boolean} trace - whether trace logging is on
-     */
-    setTrace(trace) {
-        this.appConfig.trace = !!trace
-        logger.setTrace(this.appConfig.trace)
-        writeFileAtomic(statePath, JSON.stringify({trace: this.appConfig.trace}, null, 2))
-    }
-
-    /**
-     * A trace toggle stored by setTrace wins over `trace` in app.config.json. A state file that cannot be read keeps the
-     * value from app.config.json
-     */
-    __applyStoredTrace() {
-        if (!fs.existsSync(statePath))
-            return
-        try {
-            const {trace} = JSON.parse(fs.readFileSync(statePath).toString().trim())
-            if (typeof trace === 'boolean')
-                this.appConfig.trace = trace
-        } catch (err) {
-            logger.warn({msg: 'The stored trace state cannot be read; the trace setting in app.config.json applies', err: err.message})
-        }
     }
 
     /**
@@ -405,7 +403,6 @@ class SettingsManager {
      */
     async setAppConfig(config) {
         this.appConfig = config
-        logger.init(this.appConfig.trace)
         await dataSourceManager.setDataSources([...config.dataSources.values()], container.homeDir)
     }
 
@@ -415,24 +412,47 @@ class SettingsManager {
      * @param {boolean} [save] - save config to file
      */
     async setConfig(config, nonce, save = true) {
-        //setPendingConfig reaches the same check through buildUpdates, but a current config adopted directly - the
-        //normal path for a node that was offline across an update - gets the same continuity check
+        //1. check and prepare, changing nothing. setPendingConfig reaches the same continuity check through buildUpdates,
+        //but a current config adopted directly - the normal path for a node that was offline across an update - gets it too
         if (this.config && !isAllowedValidatorsUpdate([...this.config.nodes.keys()], [...config.nodes.keys()]))
             throw new Error('Validators update is not allowed: a majority of the current node set must remain')
-        this.config = config
         if (!config.clusterSecret)
             logger.warn('RSA key is not defined')
-        this.clusterSecretObject = config.clusterSecret ? await importRSAKey(Buffer.from(config.clusterSecret, 'base64')) : null
-        const contracts = new Map([...config.contracts.values()].map(c => ([c.contractId, c.type])))
-        runnerManager.setContracts(contracts)
-        nodesManager.setNodes(config.nodes)
-        statisticsManager.setContractIds([...config.contracts.keys()])
-        container.tradesManager.setNodes([...config.nodes.keys()])
-        runnerManager.start()
-        if (nonce) //set nonce on config update
-            nonceManager.setNonce(nonceManager.nonceTypes.CONFIG, nonce)
-        if (save)
+        const clusterSecretObject = config.clusterSecret ? await importRSAKey(Buffer.from(config.clusterSecret, 'base64')) : null
+        //2. save: a failed write leaves the node on the config it runs, and the same config is taken when it arrives again
+        if (save) {
             writeFileAtomic(clusterConfigPath, JSON.stringify(config.toPlainObject(), null, 2))
+            if (nonce) //set nonce on config update
+                nonceManager.setNonce(nonceManager.nonceTypes.CONFIG, nonce)
+        }
+        //3. switch in memory, with no await
+        this.__switchConfig(config, clusterSecretObject)
+    }
+
+    /**
+     * Sets every part of the node to the new config. The config the node reports is set just before the runners start,
+     * because a runner reads the timeframe of its contract from it. A failure puts the previous config back; the parts
+     * already set are not undone.
+     * @param {Config} config - config
+     * @param {CryptoKey|null} clusterSecretObject - imported cluster key
+     * @private
+     */
+    __switchConfig(config, clusterSecretObject) {
+        const previous = this.config
+        try {
+            const contracts = new Map([...config.contracts.values()].map(c => ([c.contractId, c.type])))
+            runnerManager.setContracts(contracts)
+            nodesManager.setNodes(config.nodes)
+            statisticsManager.setContractIds([...config.contracts.keys()])
+            container.tradesManager.setNodes([...config.nodes.keys()])
+            this.clusterSecretObject = clusterSecretObject
+            this.config = config
+            runnerManager.start()
+        } catch (err) {
+            this.config = previous
+            logger.error({err, msg: 'Failed to switch to the new cluster config; the node keeps the previous config hash', hash: config.getHash()})
+            throw err
+        }
     }
 
     /**
@@ -469,13 +489,16 @@ class SettingsManager {
      * `null` - none configured, so a direct request is the only route there is;
      * a non-empty array - the usable gateways, and every request goes through them;
      * `[]` - gateways are configured and none is usable, so there is no route and nothing is sent.
-     * @param {{urls: string[], challenge: string}} gatewaysData - gateway data from disk or from the orchestrator
+     * signedOnly is kept and reported: a missing one reads as false, anything but a boolean is refused.
+     * @param {{urls: string[], challenge: string, signedOnly: (boolean|undefined)}} gatewaysData - gateway data from disk or from the orchestrator
      * @param {boolean} [save] - persist the configured list to gateways.json
      */
     setGateways(gatewaysData, save = true) {
-        const {urls, challenge} = gatewaysData || {}
+        const {urls, challenge, signedOnly = false} = gatewaysData || {}
         if (!challenge || typeof challenge !== 'string')
             throw new Error('Gateway challenge is required')
+        if (typeof signedOnly !== 'boolean')
+            throw new Error('Gateway signedOnly must be a boolean')
         if (urls !== undefined && urls !== null && !Array.isArray(urls))
             throw new Error('Gateways must be an array')
         const configuredUrls = Array.isArray(urls) ? [...urls] : []
@@ -514,7 +537,7 @@ class SettingsManager {
                 })
             routableUrls = validUrls
         }
-        this.__applyGateways(routableUrls, configuredUrls, challenge, save)
+        this.__applyGateways(routableUrls, configuredUrls, challenge, save, signedOnly)
     }
 
     /**
@@ -524,20 +547,32 @@ class SettingsManager {
      * @param {string[]} configuredUrls - the list as pushed or read from disk
      * @param {string} challenge - gateway challenge
      * @param {boolean} save - persist the configured list to gateways.json
+     * @param {boolean} [signedOnly] - whether the list asks for signed requests only
      * @private
      */
-    __applyGateways(urls, configuredUrls, challenge, save) {
-        const gatewayValidationKey = Buffer.from(this.appConfig.keypair.sign(
-            Buffer.from(getDataHash(challenge, this.appConfig.publicKey), 'hex')
+    __applyGateways(urls, configuredUrls, challenge, save, signedOnly = false) {
+        const sign = text => Buffer.from(this.appConfig.keypair.sign(
+            Buffer.from(getDataHash(text, this.appConfig.publicKey), 'hex')
         )).toString('base64')
+        //the validation key is sent to gateways; the signing key never leaves the node and only signs requests
+        const gatewayValidationKey = sign(challenge)
+        const gatewaySigningKey = sign(gatewaySigningLabel + challenge)
         if (save)
             //persist what was configured, not the subset that validated: a truncated file would read back on the next
             //boot as "no gateways configured", which is the state that posts directly
-            writeFileAtomic(gatewaysPath, JSON.stringify({urls: configuredUrls, challenge}, null, 2))
-        this.gateways = {urls, configuredUrls, challenge, gatewayValidationKey}
-        dataSourceManager.setGateways(this.gateways)
+            writeFileAtomic(gatewaysPath, JSON.stringify({urls: configuredUrls, challenge, signedOnly}, null, 2))
+        this.gateways = {urls, configuredUrls, challenge, signedOnly, gatewayValidationKey, gatewaySigningKey}
+        //the modes take the list first: under the same challenge a gateway that stays keeps its mode, and the connector
+        //is told which gateways of the list get signed requests
+        gatewayModes.setGateways(this.gateways)
+        dataSourceManager.setGateways(this.gateways, gatewayModes.getSignedUrls())
         if (isDebugging()) //the key itself is the token gateways accept, so only a fingerprint of it is logged
             logger.info({msg: 'Gateway validation key applied', fingerprint: getKeyFingerprint(gatewayValidationKey)})
+        //the modes are settled now, not at the next metrics round, so a node whose gateways are old ones does not lose
+        //them for a minute after every start and every change of the list; the metrics round stays the safety net. Not
+        //awaited: applying the list stays synchronous for its callers
+        gatewayModes.probeDue()
+            .catch(err => logger.warn({msg: 'Gateway modes could not be settled; the next metrics round tries again', err: err?.message}))
     }
 
     /**
@@ -568,16 +603,6 @@ class SettingsManager {
 
     getOperators() {
         return [...this.config.nodes.keys()]
-    }
-
-    getBaseAsset(source) {
-        if (!source)
-            throw new Error('Source is required')
-        if (this.config.baseAssets?.has(source))
-            return this.config.baseAssets.get(source)
-        if (!defaultBaseAssets.has(source))
-            throw new Error(`Base asset not found for source: ${source}`)
-        return defaultBaseAssets.get(source)
     }
 
     /**
@@ -674,6 +699,8 @@ class SettingsManager {
     get statistics() {
         //a copy: the data source manager's own list must not grow by one entry per statistics request
         const connectionIssues = [...(dataSourceManager.issues || [])]
+        connectionIssues.push(...gatewayModes.getIssues())
+        connectionIssues.push(...diskSpace.getIssues())
         //configured but none usable stops webhooks and exchanges fetches on this node; the orchestrator alerts the
         //operator on connection issues, so the state is reported there rather than only in the log
         if (Array.isArray(this.gateways?.urls) && this.gateways.urls.length === 0)
@@ -693,8 +720,7 @@ class SettingsManager {
             currentConfigHash: this.config ? this.config.getHash() : null,
             pendingConfigHash: this.pendingConfig ? this.pendingConfig.config.getHash() : null,
             connectionIssues,
-            version: container.version,
-            isTraceEnabled: this.appConfig.trace
+            version: container.version
         }
     }
 
@@ -707,3 +733,4 @@ class SettingsManager {
 }
 
 module.exports = SettingsManager
+module.exports.gatewaySigningLabel = gatewaySigningLabel

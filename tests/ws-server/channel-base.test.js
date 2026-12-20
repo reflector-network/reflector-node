@@ -246,3 +246,18 @@ describe('ChannelBase pending requests', () => {
         await expect(pending).rejects.toThrow('Request timed out after 100')
     })
 })
+
+describe('ChannelBase.bufferedAmount', () => {
+    test('gives the bytes the socket holds unsent', () => {
+        const ws = new FakeWs()
+        ws.bufferedAmount = 4096
+
+        expect(new TestChannel('peer-A', ws).bufferedAmount).toBe(4096)
+    })
+
+    test('is 0 with no socket', () => {
+        const channel = new TestChannel('peer-A', null)
+
+        expect(channel.bufferedAmount).toBe(0)
+    })
+})

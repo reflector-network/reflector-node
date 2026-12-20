@@ -161,13 +161,57 @@ describe('SettingsManager boot with a pending config it cannot use', () => {
 
     test('a valid pending update is still scheduled', async () => {
         storeCurrent(14)
-        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: rawConfig(15), signatures: [], timestamp: 1}))
+        const raw = rawConfig(15)
+        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: raw, signatures: [sign(raw, kps[0], 5_000)], timestamp: 1}))
         const manager = new SettingsManager()
 
         await manager.init()
 
         expect(manager.pendingConfig.config.decimals).toBe(15)
         expect(fs.existsSync(file('.pending.config.json.corrupt'))).toBe(false)
+    })
+})
+
+describe('SettingsManager boot with a stored update its operator did not approve', () => {
+    const raw = rawConfig(15)
+    const forgedOwn = {pubkey: kps[0].publicKey(), nonce: 9_000, signature: 'ab'.repeat(64)}
+
+    test.each([
+        ['no signature of this node', [sign(raw, kps[1], 5_000), sign(raw, kps[2], 6_000)]],
+        ['an entry under this node\'s key that does not verify', [sign(raw, kps[1], 5_000), sign(raw, kps[2], 6_000), forgedOwn]]
+    ])('an update stored with %s is removed and the node boots on its current config', async (_, signatures) => {
+        storeCurrent(14)
+        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: raw, signatures, timestamp: 1}))
+        nonceManager.setNonce.mockClear()
+        const manager = new SettingsManager()
+
+        await manager.init()
+
+        expect(manager.pendingConfig).toBeFalsy()
+        expect(manager.config.decimals).toBe(14)
+        expect(fs.existsSync(file('.pending.config.json'))).toBe(false)
+        expect(fs.existsSync(file('.pending.config.json.corrupt'))).toBe(false)
+        expect(nonceManager.setNonce).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({hash: new Config(raw).getHash()}))
+    })
+
+    test('an update that carries this node\'s approval is kept although the current config\'s node set does not list this node', async () => {
+        const others = {}
+        const otherKeys = [kps[1], kps[2], Keypair.random()]
+        otherKeys.forEach((kp, i) => {
+            others[kp.publicKey()] = {pubkey: kp.publicKey(), url: `ws://127.0.0.1:301${i}`, domain: `n${i}.example.com`}
+        })
+        const current = {...rawConfig(14), nodes: others}
+        fs.writeFileSync(file('.config.json'), JSON.stringify(new Config(current).toPlainObject()))
+        const signatures = [sign(raw, kps[0], 5_000), sign(raw, kps[1], 6_000), sign(raw, kps[2], 7_000)]
+        fs.writeFileSync(file('.pending.config.json'), JSON.stringify({config: raw, signatures, timestamp: 1}))
+        const manager = new SettingsManager()
+
+        await manager.init()
+
+        expect(manager.config.nodes.has(kps[0].publicKey())).toBe(false)
+        expect(manager.pendingConfig.config.decimals).toBe(15)
+        expect(fs.existsSync(file('.pending.config.json'))).toBe(true)
     })
 })
 
@@ -218,50 +262,26 @@ describe('SettingsManager writes secrets owner-only and whole', () => {
     })
 })
 
-describe('SettingsManager trace state', () => {
-    test('a trace toggle leaves app.config.json byte for byte as it was', async () => {
-        const manager = new SettingsManager()
-        await manager.init()
-        const before = fs.readFileSync(file('app.config.json'), 'utf8')
+describe('a trace toggle left by an earlier release', () => {
+    const leftoverWarning = {msg: '.state.json is no longer read and can be deleted; the node always logs at trace level'}
 
-        manager.setTrace(true)
-
-        expect(fs.readFileSync(file('app.config.json'), 'utf8')).toBe(before)
-        expect(JSON.parse(fs.readFileSync(file('.state.json'), 'utf8'))).toEqual({trace: true})
-        expect(manager.appConfig.trace).toBe(true)
-    })
-
-    test('the stored toggle wins over app.config.json at the next boot', async () => {
-        const first = new SettingsManager()
-        await first.init()
-        first.setTrace(true)
-
-        const second = new SettingsManager()
-        logger.init.mockClear()
-        await second.init()
-
-        expect(second.appConfig.trace).toBe(true)
-        //applied before the logger starts, so the boot itself logs at the stored level
-        expect(logger.init).toHaveBeenCalledWith(true)
-    })
-
-    test('an unreadable state file keeps the setting from app.config.json', async () => {
-        fs.writeFileSync(file('.state.json'), 'not json')
+    test.each([JSON.stringify({trace: false}), 'not json'])('.state.json holding %s is ignored with a warning and left as it is', async content => {
+        fs.writeFileSync(file('.state.json'), content)
         const manager = new SettingsManager()
 
         await manager.init()
 
-        expect(manager.appConfig.trace).toBe(false)
-        expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({msg: expect.stringContaining('trace state')}))
+        expect(logger.warn).toHaveBeenCalledWith(leftoverWarning)
+        expect(fs.readFileSync(file('.state.json'), 'utf8')).toBe(content)
+        expect(manager.setTrace).toBeUndefined()
+        expect(Object.keys(manager.appConfig)).not.toContain('trace')
     })
 
-    test('a stored trace that is not a boolean is ignored', async () => {
-        fs.writeFileSync(file('.state.json'), JSON.stringify({trace: 'yes'}))
-        const manager = new SettingsManager()
+    test('a home without the file gets no such warning, and the node writes none', async () => {
+        await new SettingsManager().init()
 
-        await manager.init()
-
-        expect(manager.appConfig.trace).toBe(false)
+        expect(logger.warn).not.toHaveBeenCalledWith(leftoverWarning)
+        expect(fs.existsSync(file('.state.json'))).toBe(false)
     })
 })
 
@@ -301,5 +321,133 @@ describe('the boot recovery path raises the CONFIG floor too', () => {
         await manager.init()
 
         expect(raise).toHaveBeenCalledWith(0) //no counted signature in this fixture
+    })
+})
+
+describe('a valid-symbols.json left in the home directory', () => {
+    const leftoverWarning = {msg: 'valid-symbols.json is no longer read and can be deleted; subscriptions are served for the assets the cluster config lists'}
+
+    test('is ignored with a warning at boot and left as it is', async () => {
+        const content = '{"exchanges": ["BTC"], "forex": "*"}'
+        fs.writeFileSync(file('valid-symbols.json'), content)
+
+        await new SettingsManager().init()
+
+        expect(logger.warn).toHaveBeenCalledWith(leftoverWarning)
+        expect(fs.readFileSync(file('valid-symbols.json'), 'utf8')).toBe(content)
+    })
+
+    test('a home without the file gets no such warning', async () => {
+        await new SettingsManager().init()
+
+        expect(logger.warn).not.toHaveBeenCalledWith(leftoverWarning)
+    })
+})
+
+describe('setConfig takes a config in full or not at all', () => {
+    const runnerManager = require('../../src/domain/runners/runner-manager')
+    const nodesManager = require('../../src/domain/nodes/nodes-manager')
+    const statisticsManager = require('../../src/domain/statistics-manager')
+    const switchMocks = [
+        runnerManager.setContracts, nodesManager.setNodes, statisticsManager.setContractIds, container.tradesManager.setNodes
+    ]
+    const hashA = new Config(rawConfig(1)).getHash()
+    const hashB = new Config(rawConfig(2)).getHash()
+
+    /**
+     * @returns {Promise<SettingsManager>} a manager booted on config A, with every mock cleared after the boot
+     */
+    async function bootOnA() {
+        storeCurrent(1)
+        const manager = new SettingsManager()
+        await manager.init()
+        for (const mock of [...switchMocks, runnerManager.start, nonceManager.setNonce])
+            mock.mockClear()
+        return manager
+    }
+
+    test('a failing write of .config.json keeps the old config, changes no runner, peer or trades list, and stores no nonce', async () => {
+        const manager = await bootOnA()
+        const realOpen = fs.openSync
+        let failed = false
+        const open = jest.spyOn(fs, 'openSync').mockImplementation((target, ...rest) => {
+            if (!failed && path.basename(String(target)).startsWith('.config.json.')) {
+                failed = true
+                throw Object.assign(new Error('ENOSPC: no space left on device'), {code: 'ENOSPC'})
+            }
+            return realOpen(target, ...rest)
+        })
+        try {
+            await expect(manager.setConfig(new Config(rawConfig(2)), 5_000)).rejects.toThrow('ENOSPC')
+
+            expect(manager.config.getHash()).toBe(hashA)
+            for (const mock of [...switchMocks, runnerManager.start, nonceManager.setNonce])
+                expect(mock).not.toHaveBeenCalled()
+
+            await manager.setConfig(new Config(rawConfig(2)), 5_000)
+            expect(manager.config.getHash()).toBe(hashB)
+        } finally {
+            open.mockRestore()
+        }
+    })
+
+    test('a normal adoption writes the file, then the nonce, and reports the new hash only once every part is set', async () => {
+        const manager = await bootOnA()
+        const order = []
+        const seen = {}
+        const record = (name, mock) => mock.mockImplementationOnce(() => {
+            order.push(name)
+            seen[name] = manager.config?.getHash()
+        })
+        record('setContracts', runnerManager.setContracts)
+        record('setNodes', nodesManager.setNodes)
+        record('setContractIds', statisticsManager.setContractIds)
+        record('tradesSetNodes', container.tradesManager.setNodes)
+        record('start', runnerManager.start)
+        nonceManager.setNonce.mockImplementationOnce(() => order.push('nonce'))
+        const realRename = fs.renameSync
+        const rename = jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+            realRename(from, to)
+            if (path.basename(to) === '.config.json')
+                order.push('file')
+        })
+        try {
+            await manager.setConfig(new Config(rawConfig(2)), 5_000)
+        } finally {
+            rename.mockRestore()
+        }
+
+        expect(order).toEqual(['file', 'nonce', 'setContracts', 'setNodes', 'setContractIds', 'tradesSetNodes', 'start'])
+        for (const name of ['setContracts', 'setNodes', 'setContractIds', 'tradesSetNodes'])
+            expect(seen[name]).toBe(hashA)
+        expect(seen.start).toBe(hashB)
+        expect(manager.config.getHash()).toBe(hashB)
+    })
+
+    test('a throw in the switch step keeps the old hash reported and logs an error', async () => {
+        const manager = await bootOnA()
+        runnerManager.start.mockImplementationOnce(() => {
+            throw new Error('start failed')
+        })
+
+        await expect(manager.setConfig(new Config(rawConfig(2)), 1)).rejects.toThrow('start failed')
+
+        expect(manager.config.getHash()).toBe(hashA)
+        expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+            msg: 'Failed to switch to the new cluster config; the node keeps the previous config hash',
+            hash: hashB
+        }))
+        expect(JSON.parse(fs.readFileSync(file('.config.json'), 'utf8')).decimals).toBe(2)
+    })
+
+    test('at boot nothing is written and no nonce is stored', async () => {
+        storeCurrent(1)
+        const before = fs.statSync(file('.config.json')).mtimeMs
+        nonceManager.setNonce.mockClear()
+
+        await new SettingsManager().init()
+
+        expect(nonceManager.setNonce).not.toHaveBeenCalled()
+        expect(fs.statSync(file('.config.json')).mtimeMs).toBe(before)
     })
 })

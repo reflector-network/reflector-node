@@ -7,5 +7,6 @@ module.exports = [
     ...require('./local'),
     ...require('./governance'),
     ...require('./resilience'),
-    ...require('./providers')
+    ...require('./providers'),
+    ...require('./gateways')
 ]

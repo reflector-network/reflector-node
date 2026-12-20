@@ -5,11 +5,15 @@ const container = require('./domain/container')
 const {isDebugging} = require('./utils/utils')
 const {storage} = require('./async-storage')
 const {redactString, safeUrl} = require('./utils/log-redaction')
+const {createReopeningStream} = require('./utils/reopening-stream')
 
 const traceLevel = 'trace'
-const infoLevel = 'info'
 const logsDir = `${container.homeDir}/logs/`
 const metricsDir = `${logsDir}/metrics/`
+//combined.log is what promtail ships: a 20 MB file holds about an hour of log, so lines written while the orchestrator
+//or the connection is down are still there when promtail can send again. error.log and metrics.log keep 2 MB files
+const COMBINED_LOG_FILE_SIZE = '20M'
+const COMBINED_LOG_MAX_FILES = 5
 const MAX_LOG_FILE_SIZE = '2M'
 const LOG_RETENTION_DAYS = '7d'
 const MAX_FILES = 20
@@ -17,7 +21,7 @@ const MAX_FILES = 20
 const circularRefTag = 'circular-ref-tag'
 
 //keys whose value is a secret wherever it appears in a logged object, down to the depth a config item is logged at
-const secretKeys = ['secret', 'clusterSecret', 'apiKey', 'gatewayValidationKey']
+const secretKeys = ['secret', 'clusterSecret', 'apiKey', 'gatewayValidationKey', 'gatewaySigningKey']
 const secretPaths = secretKeys.flatMap(key => [key, `*.${key}`, `*.*.${key}`, `*.*.*.${key}`])
 
 /**
@@ -166,44 +170,40 @@ const rfsOptions = {
     path: logsDir,
     maxFiles: MAX_FILES
 }
+const combinedLogOptions = {...rfsOptions, size: COMBINED_LOG_FILE_SIZE, maxFiles: COMBINED_LOG_MAX_FILES}
 
-const errorLogStream = rfs.createStream('error.log', rfsOptions)
-const combinedLogStream = rfs.createStream('combined.log', rfsOptions)
+/**
+ * Opens a log file whose failed write (a full disk, for one) drops lines instead of stopping the node
+ * @param {string} name - file name
+ * @param {object} options - rotating-file-stream options
+ * @returns {{write: function}}
+ */
+function openLogFile(name, options) {
+    return createReopeningStream(name, () => rfs.createStream(name, options), dropped => {
+        //later, so the warning is not written from inside a write
+        setImmediate(() => logger.warn({msg: 'Log lines were dropped while the log file could not be written', file: name, dropped}))
+    })
+}
+
+const errorLogStream = openLogFile('error.log', rfsOptions)
+const combinedLogStream = openLogFile('combined.log', combinedLogOptions)
 
 
 const streams = [
     {stream: errorLogStream, level: 'error'},
-    {stream: combinedLogStream, level: traceLevel, combined: true}
+    {stream: combinedLogStream, level: traceLevel}
 ]
 
 if (isDebugging()) {
     streams.push({
         stream: process.stdout,
-        level: traceLevel,
-        combined: true
+        level: traceLevel
     })
 }
 
 const logger = pino(baseLogOptions, pino.multistream(streams))
-logger.level = infoLevel
 
-logger.init = (trace) => {
-    logger.setTrace(trace)
-}
-
-logger.setTrace = (trace) => {
-    logger.level = trace ? traceLevel : infoLevel
-    streams.filter(s => s.combined)
-        .forEach(s => {
-            s.level = logger.level
-        })
-    if (trace)
-        logger.trace(`Logger level set to ${logger.level}`)
-    else
-        logger.info(`Logger level set to ${logger.level}`)
-}
-
-const metricsLogStream = rfs.createStream('metrics.log', {...rfsOptions, path: metricsDir})
+const metricsLogStream = openLogFile('metrics.log', {...rfsOptions, path: metricsDir})
 const metricsLogger = pino(baseLogOptions, metricsLogStream)
 metricsLogger.level = 'info'
 

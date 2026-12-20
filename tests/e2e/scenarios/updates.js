@@ -1,7 +1,7 @@
 const {nativeToScVal, xdr, Address, Keypair} = require('@stellar/stellar-sdk')
-const {OracleClient} = require('@reflector/reflector-shared')
+const {OracleClient, Asset} = require('@reflector/reflector-shared')
 const flow = require('../lib/flow')
-const {contractOf, mutations} = require('../lib/config')
+const {contractOf, contractsOfType, mutations} = require('../lib/config')
 const {toJson} = require('../lib/chain')
 const {settings} = require('../lib/env')
 
@@ -59,31 +59,59 @@ async function restoreFeeToken(ctx) {
 }
 
 /**
- * A beam prices only the feeds someone paid for, and a feed it adds starts unpaid. Its fee token is switched to one this
- * run issues, so a holder of it can pay one day of access to the new asset for itself; the next beam tick must price it,
- * the payer must read the price, a caller that did not pay must be refused, and the fee token is put back
+ * The asset as a contract holds it: a Stellar asset by its contract id on the cluster's network
+ * @param {{type: number, code: string}} asset - asset of the cluster config
+ * @returns {{type: number, code: string}}
+ */
+function contractAsset(asset) {
+    return new Asset(asset.type, asset.code).toOracleContractAsset(settings.passphrase)
+}
+
+function assetScVal(asset) {
+    const {type, code} = contractAsset(asset)
+    return type === 1 ? xdr.ScVal.scvVec([nativeToScVal('Stellar', {type: 'symbol'}), new Address(code).toScVal()]) : otherAsset(code)
+}
+
+const assetName = asset => asset.code.split(':')[0]
+
+/**
+ * A beam prices only the feeds someone paid for. Its fee token is switched to one this run issues, so a holder of it
+ * can pay one day of access to the assets for itself. The caller puts the fee token back (restoreFeeToken)
+ * @param {object} ctx - runner context
+ * @param {object} beam - beam contract config
+ * @param {{type: number, code: string}[]} assets - assets of the beam to pay for
+ * @returns {Promise<Keypair>} the account that paid and may read the prices
+ */
+async function payFeeds(ctx, beam, assets) {
+    const {holder: payer, tokenId} = await ctx.chain.createToken('E2EFEE')
+    ctx.beamFeeToken = {contractId: beam.contractId, token: beam.feeConfig.token}
+    await flow.applyChange(ctx, r => mutations.setFeeToken(r, beam.contractId, tokenId), {expect: 'oracle_fee_config'})
+    ctx.log(`the beam's fee token is ${tokenId.slice(0, 8)} for this run`)
+    const amount = BigInt(beam.feeConfig.fee) * BigInt(assets.length) //one day of each feed
+    const client = new OracleClient(settings.passphrase, settings.sorobanRpc, beam.contractId)
+    const self = payer.publicKey()
+    const tx = await client.track(await ctx.chain.account(self), {sponsor: self, consumer: self, assets: assets.map(contractAsset), amount},
+        {fee: 1000000, timebounds: {minTime: 0, maxTime: Math.floor((Date.now() + 60000) / 1000)}})
+    const {returnValue} = await ctx.chain.submit(tx, payer)
+    for (const [i, asset] of assets.entries()) {
+        const until = Number(returnValue[i]) * 1000
+        if (!(until > Date.now() + day - 60 * 60 * 1000 && until < Date.now() + day + 60 * 60 * 1000))
+            throw new Error(`Paying one day of ${assetName(asset)} gave access until ${new Date(until).toISOString()}`)
+    }
+    ctx.log(`paid ${assets.map(assetName).join(', ')} on the beam until ${new Date(Number(returnValue[0]) * 1000).toISOString()}`)
+    return payer
+}
+
+/**
+ * A feed a beam adds starts unpaid. One day of it is paid for; the next beam tick must price it, the payer must read
+ * the price, a caller that did not pay must be refused, and the fee token is put back
  * @param {object} ctx - runner context
  * @param {object} beam - beam contract config
  * @param {string} code - the asset just added
  * @returns {Promise<void>}
  */
 async function trackNewAsset(ctx, beam, code) {
-    const {holder: payer, tokenId} = await ctx.chain.createToken('E2EFEE')
-    ctx.beamFeeToken = {contractId: beam.contractId, token: beam.feeConfig.token}
-    await flow.applyChange(ctx, r => mutations.setFeeToken(r, beam.contractId, tokenId), {expect: 'oracle_fee_config'})
-    ctx.log(`the beam's fee token is ${tokenId.slice(0, 8)} for this run`)
-    const asset = {type: 2, code}
-    const amount = BigInt(beam.feeConfig.fee) //one day of one feed
-    const client = new OracleClient(settings.passphrase, settings.sorobanRpc, beam.contractId)
-    const self = payer.publicKey()
-    const tx = await client.track(await ctx.chain.account(self), {sponsor: self, consumer: self, assets: [asset], amount},
-        {fee: 1000000, timebounds: {minTime: 0, maxTime: Math.floor((Date.now() + 60000) / 1000)}})
-    const {returnValue} = await ctx.chain.submit(tx, payer)
-    const until = Number(returnValue[0]) * 1000
-    if (!(until > Date.now() + day - 60 * 60 * 1000 && until < Date.now() + day + 60 * 60 * 1000))
-        throw new Error(`Paying one day of ${code} gave access until ${new Date(until).toISOString()}`)
-    ctx.log(`paid ${code} on the beam until ${new Date(until).toISOString()}`)
-
+    const payer = await payFeeds(ctx, beam, [{type: 2, code}])
     await flow.waitTicks(ctx, beam, 1)
     const caller = new Address(payer.publicKey()).toScVal()
     const price = await ctx.chain.simulate(beam.contractId, 'lastprice', [caller, otherAsset(code)], payer.publicKey())
@@ -96,6 +124,38 @@ async function trackNewAsset(ctx, beam, code) {
     if (!/#102/.test(refused.message))
         throw refused
     await restoreFeeToken(ctx)
+}
+
+/**
+ * A beam writes nothing until a feed is paid for, so the beams of a new cluster land no price update at all. For each
+ * beam, pays one day of every feed nobody pays for now, waits for the price update the payment starts and reads the
+ * prices as the payer. From then on the health check between scenarios judges the beam until the paid day ends
+ * @param {object} ctx - runner context
+ * @returns {Promise<void>}
+ */
+async function payEveryBeam(ctx) {
+    const beams = contractsOfType((await flow.current(ctx)).raw, 'oracle_beam')
+    for (const beam of beams) {
+        const name = `${beam.dataSource} beam ${beam.contractId.slice(0, 8)}`
+        const {expiration} = await ctx.chain.oracleState(beam.contractId)
+        const unpaid = beam.assets.filter((asset, i) => !(expiration[i] > Date.now()))
+        if (!unpaid.length) {
+            ctx.log(`${name}: every feed is paid for already`)
+            continue
+        }
+        ctx.log(`${name}: ${unpaid.length} of ${beam.assets.length} feeds are not paid for`)
+        const payer = await payFeeds(ctx, beam, unpaid)
+        const [tick] = await flow.waitTicks(ctx, beam, 1)
+        const caller = new Address(payer.publicKey()).toScVal()
+        const priced = []
+        for (const asset of unpaid)
+            if (await ctx.chain.simulate(beam.contractId, 'lastprice', [caller, assetScVal(asset)], payer.publicKey()))
+                priced.push(assetName(asset))
+        if (!priced.length)
+            throw new Error(`The ${name} has no price for the account that paid for ${unpaid.map(assetName).join(', ')}`)
+        ctx.log(`${name}: price update of ${new Date(tick).toISOString()}; the payer reads ${priced.join(', ')}`)
+        await restoreFeeToken(ctx)
+    }
 }
 
 /**
@@ -212,6 +272,18 @@ module.exports = [
         title: 'Beam cache size',
         requires: requireContract('oracle_beam', 'exchanges'),
         run: ctx => toggleCacheSize(ctx, 'oracle_beam')
+    },
+    {
+        id: 'B4',
+        title: 'Every beam prices its paid feeds',
+        async requires(ctx) {
+            const beams = contractsOfType((await flow.current(ctx)).raw, 'oracle_beam')
+            if (!beams.length)
+                return 'no oracle_beam contract'
+            return beams.every(beam => beam.feeConfig) ? null : 'a beam has no fee config'
+        },
+        run: payEveryBeam,
+        restore: restoreFeeToken
     },
     {
         id: 'U6',

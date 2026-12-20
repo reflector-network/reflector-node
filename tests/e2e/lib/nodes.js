@@ -6,11 +6,34 @@ const {settings, nodeHome, readJson, writeJson, stateFile} = require('./env')
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+/**
+ * @param {string[]} args - docker arguments
+ * @returns {string[]} the values handed to a container's environment (`-e NAME=value`), longest first
+ */
+function environmentValues(args) {
+    return args
+        .map((arg, i) => (arg.startsWith('--env=') ? arg.slice(6) : args[i - 1] === '-e' || args[i - 1] === '--env' ? arg : ''))
+        .filter(pair => pair.includes('='))
+        .map(pair => pair.slice(pair.indexOf('=') + 1))
+        .filter(Boolean)
+        .sort((a, b) => b.length - a.length)
+}
+
+/**
+ * Runs docker. A value handed to a container's environment can be a key, so the error of a failed call shows `***`
+ * in its place, in the arguments and in what docker wrote.
+ * @param {string[]} args - docker arguments
+ * @returns {Promise<string>} what docker printed
+ */
 function docker(args) {
     return new Promise((resolve, reject) => {
         execFile('docker', args, (error, stdout, stderr) => {
-            if (error)
-                return reject(new Error(`docker ${args.join(' ')} failed: ${(stderr || error.message).trim()}`))
+            if (error) {
+                let text = `docker ${args.join(' ')} failed: ${(stderr || error.message).trim()}`
+                for (const value of environmentValues(args))
+                    text = text.split(value).join('***')
+                return reject(new Error(text))
+            }
             resolve(stdout.trim())
         })
     })
@@ -207,6 +230,7 @@ function readLogLines(index, sinceMs) {
 }
 
 module.exports = {
+    docker,
     containerName,
     runArgs,
     isRunning,

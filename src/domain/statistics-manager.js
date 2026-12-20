@@ -1,8 +1,12 @@
 const {mapToPlainObject, ContractTypes} = require('@reflector/reflector-shared')
 const nodesManager = require('../domain/nodes/nodes-manager')
 const logger = require('../logger')
-const {makeRequest, loggableHost} = require('../utils/requests-helper')
+const {loggableHost} = require('../utils/requests-helper')
+const {gatewayRequest} = require('../utils/gateway-request')
 const container = require('./container')
+const gatewayModes = require('./gateway-modes')
+const {toLoggedMetrics} = require('./gateway-metrics')
+const fetchRecords = require('./prices/fetch-records')
 
 class ContractStatistics {
     constructor(contractId, type) {
@@ -118,32 +122,59 @@ class StatisticsManager {
         this.__metricsWorker()
     }
 
+    /**
+     * How many gateways the node has configured and how many answered the last metrics request; null until a metrics
+     * round has found the settings
+     * @type {{configured: number, answering: number, signedOnly: boolean}|null}
+     * @private
+     */
+    __gateways = null
+
     async __metricsWorker() {
         try {
-            const {urls, gatewayValidationKey} = container?.settingsManager?.gateways || {}
+            //the modes are settled first: a key-mode gateway due for its hourly signed try and whatever an earlier
+            //settling left undone are asked here, and a probe still running for a gateway that refused a request (it
+            //starts at the refusal) is waited for, so this round's requests already go by the settled modes. A failure
+            //does not cost the round: it polls by the modes as they are
+            try {
+                await gatewayModes.probeDue()
+            } catch (err) {
+                logger.warn({msg: 'Gateway modes could not be settled; the next metrics round tries again', err: err?.message})
+            }
+            const gateways = container?.settingsManager?.gateways
+            const {urls} = gateways || {}
             const gatewayUrls = urls || [] //urls is null when no gateways are configured; this path never goes direct
 
             const metrics = []
-            const requests = []
+            let answering = 0
+            //one at a time: the node allows two host lookups in flight and refuses a third (ssrf-validator.js), so
+            //asking every gateway at once refused the third and later ones named by a host, every minute
             for (let i = 0; i < gatewayUrls.length; i++) {
                 const currentGateway = gatewayUrls[i]
-                requests[i] =
-                        makeRequest(`${currentGateway}/metrics`,
-                            {
-                                headers: {'x-gateway-validation': gatewayValidationKey},
-                                timeout: 5000,
-                                validateSsrf: true
-                            })
-                            .then(response => {
-                                metrics[i] = response.data
-                            })
-                            .catch(e => {
-                                metrics[i] = 'n/a'
-                                //the host only: a gateway url can carry a token in its path
-                                logger.warn({msg: 'Failed to send metrics data', host: loggableHost(currentGateway), err: e.safeMessage || e.message})
-                            })
+                try {
+                    //signed, or with key 1 in the header, by the gateway's mode
+                    const response = await gatewayRequest(currentGateway, '/metrics')
+                    //a string is what a changed content type gives: it is no metrics answer
+                    if (response.data === null || typeof response.data !== 'object' || Array.isArray(response.data)) {
+                        const error = new Error('Gateway metrics answer is not a JSON object')
+                        error.safeMessage = error.message
+                        throw error
+                    }
+                    //webhooks by host and no error texts: an older gateway files a webhook under its path
+                    metrics[i] = toLoggedMetrics(response.data)
+                    answering++
+                } catch (e) {
+                    metrics[i] = 'n/a'
+                    //the host only: a gateway url can carry a token in its path
+                    logger.warn({msg: 'Failed to send metrics data', host: loggableHost(currentGateway), err: e.safeMessage || e.message})
+                }
             }
-            await Promise.all(requests)
+            if (gateways)
+                this.__gateways = {
+                    configured: (gateways.configuredUrls || gatewayUrls).length,
+                    answering,
+                    signedOnly: gateways.signedOnly === true
+                }
             const gatewaysMetrics = {
                 gatewaysCount: gatewayUrls.length,
                 from: this.__lastGatewayMetricsDate,
@@ -253,6 +284,7 @@ class StatisticsManager {
             oracleStatistics: contractStatistics, //legacy
             contractStatistics,
             processedHashes,
+            dataFetch: {fetches: fetchRecords.getAll(), gateways: this.__gateways},
             ...settingsStatistics
         }
     }

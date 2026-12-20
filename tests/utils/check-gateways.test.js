@@ -48,6 +48,17 @@ describe('checkGateways, the release pre-flight over gateways.json', () => {
         expect(`${bom}${content}`.trim()).toBe(content)
     })
 
+    test('signedOnly true, false or missing is fine; any other value is a problem and makes the file unusable', () => {
+        const urls = ['https://gw.example.com']
+        expect(checkGateways(file({urls, challenge, signedOnly: true}))).toEqual({state: 'usable', problems: []})
+        expect(checkGateways(file({urls, challenge, signedOnly: false}))).toEqual({state: 'usable', problems: []})
+        expect(checkGateways(file({urls: [], challenge, signedOnly: true}))).toEqual({state: 'none', problems: []})
+        for (const signedOnly of ['yes', 1, null, [], {}]) {
+            expect(checkGateways(file({urls, challenge, signedOnly}))).toEqual({state: 'unusable', problems: ['signedOnly must be true or false']})
+            expect(checkGateways(file({urls: [], challenge, signedOnly}))).toEqual({state: 'unusable', problems: ['signedOnly must be true or false']})
+        }
+    })
+
     test('ten urls are allowed', () => {
         const urls = Array.from({length: 10}, (_, i) => `https://gw${i}.example.com`)
         expect(checkGateways(file({urls, challenge}))).toEqual({state: 'usable', problems: []})

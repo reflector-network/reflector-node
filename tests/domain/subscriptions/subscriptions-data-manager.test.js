@@ -2,15 +2,11 @@
 /*
  * Unit tests for SubscriptionContractManager and module-level helpers.
  *
- * Several getWebhook / __ensureWebhooksDecrypted tests pin the INTENDED
- * behavior of the recent refactor and currently fail against the live source
- * because the guard at src/domain/subscriptions/subscriptions-data-manager.js:89
- * is inverted (reads `if (clusterSecretObject) return null` — should read
- * `if (!clusterSecretObject) return null`). Each such test is tagged inline.
+ * A subscription is stored with `webhook: null` and nothing is decrypted when it is read. The webhook is decrypted
+ * by ensureWebhooksDecrypted, on request, for the subscriptions the caller gives it (the ones the config serves).
  */
 
 jest.mock('../../../src/domain/container', () => ({
-    validSymbols: {src: '*', strict: ['USD', 'EUR']},
     settingsManager: {
         clusterSecretObject: null,
         getBlockchainConnectorSettings: jest.fn(() => ({sorobanRpc: ['rpc']}))
@@ -29,7 +25,7 @@ jest.mock('../../../src/utils/rpc-helper', () => ({
 
 jest.mock('../../../src/utils/crypto-helper', () => ({decrypt: jest.fn()}))
 
-jest.mock('../../../src/utils/ssrf-validator', () => ({validateWebhookUrl: jest.fn()}))
+jest.mock('../../../src/utils/ssrf-validator', () => ({validateSubscriberWebhookUrl: jest.fn()}))
 
 jest.mock('@reflector/reflector-shared', () => ({
     getSubscriptions: jest.fn(),
@@ -60,7 +56,7 @@ const container = require('../../../src/domain/container')
 const dataSourcesManager = require('../../../src/domain/data-sources-manager')
 const {getLastContractEvents, getEventsLedgerInfo} = require('../../../src/utils/rpc-helper')
 const {decrypt} = require('../../../src/utils/crypto-helper')
-const {validateWebhookUrl} = require('../../../src/utils/ssrf-validator')
+const {validateSubscriberWebhookUrl} = require('../../../src/utils/ssrf-validator')
 const SubscriptionsSyncData = require('../../../src/domain/subscriptions/subscriptions-sync-data')
 const {
     SubscriptionContractManager,
@@ -70,12 +66,14 @@ const {
     getAllSubscriptions
 } = require('../../../src/domain/subscriptions/subscriptions-data-manager')
 
-//`getWebhook` is not exported; reach it through __setSubscription side effects,
-//which invoke it exactly once per raw subscription.
+//`getWebhook` is not exported; reach it through ensureWebhooksDecrypted, which invokes it once for each given
+//subscription whose webhook is still null.
 async function decryptThrough(manager, webhookBuffer) {
     const raw = makeRawSubscription({id: 1n, webhook: webhookBuffer})
     await manager.__setSubscription(raw)
     const stored = manager.__subscriptions.get(1n)
+    if (stored)
+        await manager.ensureWebhooksDecrypted([stored])
     return stored ? stored.webhook : undefined
 }
 
@@ -108,7 +106,7 @@ beforeEach(() => {
     shared.getSubscriptions.mockResolvedValue([])
     shared.getSubscriptionsContractState.mockResolvedValue({lastSubscriptionId: 0n})
     shared.Asset.mockImplementation((type, code) => ({type, code, isContractId: false}))
-    validateWebhookUrl.mockImplementation(() => undefined) //no-op by default
+    validateSubscriberWebhookUrl.mockImplementation(() => undefined) //no-op by default
     SubscriptionsSyncData.mockImplementation(data => ({
         __data: data,
         timestamp: data?.timestamp ?? 0,
@@ -121,7 +119,7 @@ beforeEach(() => {
     }))
 })
 
-describe('getWebhook (exercised via __setSubscription)', () => {
+describe('getWebhook (exercised via ensureWebhooksDecrypted)', () => {
     test('key missing + non-empty buffer → returns null (defer)', async () => {
         container.settingsManager.clusterSecretObject = null
         const mgr = new SubscriptionContractManager('c1')
@@ -132,7 +130,7 @@ describe('getWebhook (exercised via __setSubscription)', () => {
 
     test('key missing + empty buffer → returns null (defer regardless of buffer)', async () => {
         //Under the flipped guard, an empty buffer still defers when the key is missing — simpler than
-        //reordering the checks, and harmless because __ensureWebhooksDecrypted will resolve it to []
+        //reordering the checks, and harmless because ensureWebhooksDecrypted will resolve it to []
         //on the next pass once the key lands.
         container.settingsManager.clusterSecretObject = null
         const mgr = new SubscriptionContractManager('c1')
@@ -159,10 +157,10 @@ describe('getWebhook (exercised via __setSubscription)', () => {
         ])
     })
 
-    test('key present + validateWebhookUrl rejects one URL → keeps the rest', async () => {
+    test('key present + validateSubscriberWebhookUrl rejects one URL → keeps the rest', async () => {
         container.settingsManager.clusterSecretObject = {fake: 'key'}
         decrypt.mockResolvedValue(new TextEncoder().encode('https://good.example,bad-scheme://x'))
-        validateWebhookUrl.mockImplementation((url) => {
+        validateSubscriberWebhookUrl.mockImplementation((url) => {
             if (!url.startsWith('https://'))
                 throw new Error('blocked scheme')
         })
@@ -228,6 +226,29 @@ describe('getWebhook (exercised via __setSubscription)', () => {
                 expect(logged).not.toContain(fragment)
         }
     })
+
+    test('a webhook that cannot be delivered is left out when the subscription is loaded, and the log names the subscription', async () => {
+        //with the real rules: these urls used to be accepted here and sent to every gateway on every trigger
+        const logger = require('../../../src/logger')
+        validateSubscriberWebhookUrl.mockImplementation(jest.requireActual('../../../src/utils/ssrf-validator').validateSubscriberWebhookUrl)
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
+        decrypt.mockResolvedValue(new TextEncoder().encode(JSON.stringify([
+            {url: 'http://127.0.0.1:8080/x'},
+            {url: 'http://169.254.169.254/latest/meta-data/'},
+            {url: ['https://array.example/x']},
+            {url: 'https://good.example/hook'}
+        ])))
+        logger.error.mockClear()
+        const mgr = new SubscriptionContractManager('c1')
+        const webhook = await decryptThrough(mgr, Buffer.from([1]))
+        expect(webhook).toEqual([{url: 'https://good.example/hook'}])
+        expect(logger.error).toHaveBeenCalledTimes(3)
+        for (const [entry] of logger.error.mock.calls)
+            expect(entry).toMatchObject({msg: 'Invalid webhook URL for subscription', contract: 'c1'})
+        expect(logger.error.mock.calls.map(([entry]) => entry.err)).toEqual([
+            'Webhook url points at a private address', 'Webhook url points at a private address', 'Invalid webhook url'
+        ])
+    })
 })
 
 describe('SubscriptionContractManager constructor', () => {
@@ -262,13 +283,21 @@ describe('__setSubscription', () => {
         expect(mgr.__subscriptions.size).toBe(1)
     })
 
-    test('symbol not in allowlist → skipped', async () => {
+    test('an active subscription is kept whatever its symbols: the config decides at each tick whether it is served', async () => {
         const mgr = new SubscriptionContractManager('c1')
         await mgr.__setSubscription(makeRawSubscription({
-            base: {source: 'strict', asset: 'BTC'},  //strict allowlist is USD/EUR only
-            quote: {source: 'strict', asset: 'USD'}
+            base: {source: 'src', asset: 'NOSUCHCOIN'},
+            quote: {source: 'other', asset: 'ZZZ'}
         }))
-        expect(mgr.__subscriptions.size).toBe(0)
+        expect(mgr.__subscriptions.size).toBe(1)
+    })
+
+    test('nothing is decrypted when a subscription is read', async () => {
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
+        const mgr = new SubscriptionContractManager('c1')
+        await mgr.__setSubscription(makeRawSubscription({id: 9n}))
+        expect(mgr.__subscriptions.get(9n).webhook).toBeNull()
+        expect(decrypt).not.toHaveBeenCalled()
     })
 
     test('source not registered → skipped', async () => {
@@ -295,6 +324,8 @@ describe('__setSubscription', () => {
         expect(stored.heartbeat).toBe(10)
         expect(stored.lastCharge).toBe(Number(1_700_000n))
         expect(stored.rawWebhook).toBe(rawBuf)  //new field from the recent diff
+        expect(stored.webhook).toBeNull() //decrypted only once the subscription is served
+        await mgr.ensureWebhooksDecrypted([stored])
         expect(stored.webhook).toEqual([{url: 'https://a.example'}])
     })
 
@@ -320,7 +351,9 @@ describe('__setSubscription', () => {
     })
 })
 
-describe('__ensureWebhooksDecrypted', () => {
+describe('ensureWebhooksDecrypted', () => {
+    const all = mgr => [...mgr.__subscriptions.values()]
+
     function seed(mgr, entries) {
         for (const [id, data] of entries)
             mgr.__subscriptions.set(id, data)
@@ -333,7 +366,7 @@ describe('__ensureWebhooksDecrypted', () => {
             [1n, {webhook: [{url: 'https://a'}], rawWebhook: Buffer.from([1])}],
             [2n, {webhook: [], rawWebhook: Buffer.alloc(0)}]  //empty array is still decrypted (non-null)
         ])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         expect(decrypt).not.toHaveBeenCalled()
     })
 
@@ -343,7 +376,7 @@ describe('__ensureWebhooksDecrypted', () => {
         const mgr = new SubscriptionContractManager('c1')
         const rawBuf = Buffer.from([8, 8])
         seed(mgr, [[7n, {webhook: null, rawWebhook: rawBuf}]])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         const sub = mgr.__subscriptions.get(7n)
         expect(sub.webhook).toEqual([{url: 'https://a.example'}])
     })
@@ -352,7 +385,7 @@ describe('__ensureWebhooksDecrypted', () => {
         container.settingsManager.clusterSecretObject = null
         const mgr = new SubscriptionContractManager('c1')
         seed(mgr, [[7n, {webhook: null, rawWebhook: Buffer.from([9])}]])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         expect(mgr.__subscriptions.get(7n).webhook).toBeNull()
         expect(decrypt).not.toHaveBeenCalled()
     })
@@ -366,9 +399,23 @@ describe('__ensureWebhooksDecrypted', () => {
             [1n, {webhook: existing, rawWebhook: Buffer.from([1])}],
             [2n, {webhook: null, rawWebhook: Buffer.from([2])}]
         ])
-        await mgr.__ensureWebhooksDecrypted()
+        await mgr.ensureWebhooksDecrypted(all(mgr))
         expect(mgr.__subscriptions.get(1n).webhook).toBe(existing)   //untouched
         expect(mgr.__subscriptions.get(2n).webhook).toEqual([{url: 'https://new.example'}])
+        expect(decrypt).toHaveBeenCalledTimes(1)
+    })
+
+    test('only the subscriptions it is given are decrypted', async () => {
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
+        decrypt.mockResolvedValue(new TextEncoder().encode('https://served.example'))
+        const mgr = new SubscriptionContractManager('c1')
+        seed(mgr, [
+            [1n, {id: 1n, webhook: null, rawWebhook: Buffer.from([1])}],
+            [2n, {id: 2n, webhook: null, rawWebhook: Buffer.from([2])}]
+        ])
+        await mgr.ensureWebhooksDecrypted([mgr.__subscriptions.get(1n)])
+        expect(mgr.__subscriptions.get(1n).webhook).toEqual([{url: 'https://served.example'}])
+        expect(mgr.__subscriptions.get(2n).webhook).toBeNull()
         expect(decrypt).toHaveBeenCalledTimes(1)
     })
 })
@@ -410,7 +457,7 @@ describe('processLastEvents', () => {
 
     test('created event → subscription added with id merged into rawSubscription', async () => {
         container.settingsManager.clusterSecretObject = {fake: 'key'}
-        decrypt.mockResolvedValue(new TextEncoder().encode(''))  //→ null webhook, still inserts with rawWebhook
+        decrypt.mockResolvedValue(new TextEncoder().encode(''))  //not called when the subscription is read; the webhook stays null
         const mgr = new SubscriptionContractManager('c1')
         mgr.__lastLedger = 500
         const rawSubscription = makeRawSubscription({id: undefined})
@@ -529,12 +576,118 @@ describe('processLastEvents', () => {
         expect(mgr.__subscriptions.has(16n)).toBe(false)
     })
 
-    test('__ensureWebhooksDecrypted is called exactly once at the end', async () => {
+    test('the events are applied without decrypting a webhook', async () => {
+        container.settingsManager.clusterSecretObject = {fake: 'key'}
         const mgr = new SubscriptionContractManager('c1')
         mgr.__lastLedger = 500
-        const spy = jest.spyOn(mgr, '__ensureWebhooksDecrypted').mockResolvedValue(undefined)
+        getLastContractEvents.mockResolvedValue({
+            events: [makeEvent(['contract', 'created'], [77n, makeRawSubscription({id: undefined})])],
+            lastLedger: 600
+        })
         await mgr.processLastEvents()
-        expect(spy).toHaveBeenCalledTimes(1)
+        expect(mgr.__subscriptions.get(77n).webhook).toBeNull()
+        expect(decrypt).not.toHaveBeenCalled()
+    })
+})
+
+describe('one event read at a time', () => {
+    const held = () => {
+        const reads = []
+        getLastContractEvents.mockImplementation((contract, start) => new Promise((resolve, reject) => {
+            reads.push({start, resolve: lastLedger => resolve({events: [], lastLedger}), reject})
+        }))
+        return reads
+    }
+    const flush = () => new Promise(resolve => setImmediate(resolve))
+
+    test('a second tick while a read is running starts no second read; both get the same result', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        const reads = held()
+
+        const first = mgr.__readEvents(['rpc'], 500)
+        const second = mgr.__readEvents(['rpc'], 500)
+        reads[0].resolve(321)
+
+        expect(await first).toEqual({events: [], lastLedger: 321})
+        expect(await second).toEqual({events: [], lastLedger: 321})
+        expect(getLastContractEvents).toHaveBeenCalledTimes(1)
+    })
+
+    test('a full reload asked while a read from another ledger runs waits for it and reads from its own ledger', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        let inFlight = 0
+        let maxInFlight = 0
+        const starts = []
+        getLastContractEvents.mockImplementation(async (contract, start) => {
+            starts.push(start)
+            maxInFlight = Math.max(maxInFlight, ++inFlight)
+            await flush()
+            inFlight--
+            return {events: [], lastLedger: start + 1}
+        })
+
+        const incremental = mgr.__readEvents(['rpc'], 500)
+        const reload = mgr.__readEvents(['rpc'], 640)
+
+        expect((await incremental).lastLedger).toBe(501)
+        expect((await reload).lastLedger).toBe(641)
+        expect(starts).toEqual([500, 640])
+        expect(maxInFlight).toBe(1)
+    })
+
+    test('a read that settles after its tick gave up is applied by the next tick, with no new read', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        mgr.__lastLedger = 500
+        const reads = held()
+        const never = new Promise(() => {})
+
+        const tick1 = mgr.processLastEvents(() => never) //the bound expired: the tick never applies its read
+        tick1.catch(() => {})
+        await flush()
+        expect(reads).toHaveLength(1)
+        reads[0].resolve(777) //settles before the next tick
+        await flush()
+
+        await mgr.processLastEvents()
+
+        expect(getLastContractEvents).toHaveBeenCalledTimes(1)
+        expect(mgr.__lastLedger).toBe(777)
+        //the next tick continues from there
+        const next = mgr.processLastEvents()
+        await flush()
+        expect(reads).toHaveLength(2)
+        expect(reads[1].start).toBe(777)
+        reads[1].resolve(800)
+        await next
+    })
+
+    test('a read left for another ledger is discarded', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        const reads = held()
+        const first = mgr.__readEvents(['rpc'], 500)
+        reads[0].resolve(777)
+        await first
+
+        const other = mgr.__readEvents(['rpc'], 640)
+        await flush()
+        expect(reads).toHaveLength(2)
+        reads[1].resolve(900)
+        expect((await other).lastLedger).toBe(900)
+    })
+
+    test('a rejected read clears the guard, so the next tick starts a new read', async () => {
+        const mgr = new SubscriptionContractManager('c1')
+        const reads = held()
+
+        const first = mgr.__readEvents(['rpc'], 500)
+        reads[0].reject(new Error('rpc down'))
+        await expect(first).rejects.toThrow('rpc down')
+
+        const second = mgr.__readEvents(['rpc'], 500)
+        await flush()
+        expect(reads).toHaveLength(2)
+        reads[1].resolve(600)
+        expect((await second).lastLedger).toBe(600)
     })
 })
 
@@ -803,46 +956,131 @@ describe('trySetRawSyncData payload shape', () => {
         return {size, timestamp: 1_700_000_000_000}
     }
 
-    test('a cold contract accepts a payload at the floor', async () => {
-        const manager = new SubscriptionContractManager('contract-1')
-        //nothing agreed and nothing live, so the cap is the floor: minSyncDataEntries
+    /**
+     * @returns {Object.<string, {lastNotification: number, lastPrice: string}>} the most entries of the shortest form that
+     * fit one frame
+     */
+    function fullestFrameMap() {
+        const syncData = {}
+        const constants = require('../../../src/ws-server/contstants')
+        let bytes = Buffer.byteLength('{"data":{"syncData":{},"timestamp":1700000040000},"signatures":[]}')
+        for (let id = 0; ; id++) {
+            //"<id>":{"lastNotification":0,"lastPrice":"0"}, and a comma
+            const entryBytes = String(id).length + 3 + Buffer.byteLength('{"lastNotification":0,"lastPrice":"0"}') + 1
+            if (bytes + entryBytes > constants.maxPayload)
+                return syncData
+            bytes += entryBytes
+            syncData[String(id)] = {lastNotification: 0, lastPrice: '0'}
+        }
+    }
 
-        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(4096), timestamp: 1_700_000_040_000}, signatures: []})
+    test('a node with no agreed map takes a 1 MiB map of the shortest entries', async () => {
+        const manager = new SubscriptionContractManager('contract-1')
+        const syncData = fullestFrameMap()
+        expect(Object.keys(syncData).length).toBeGreaterThan(22000)
+
+        await manager.trySetRawSyncData({data: {syncData, timestamp: 1_700_000_040_000}, signatures: []})
 
         expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
     })
 
-    test('a cold contract rejects a payload one entry above the floor', async () => {
+    test('the cap is above the most entries that fit in a frame', () => {
+        expect(Object.keys(fullestFrameMap()).length).toBeLessThan(32768)
+    })
+
+    test('a map of 32,768 entries is taken', async () => {
         const manager = new SubscriptionContractManager('contract-1')
 
-        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(4097), timestamp: 1_700_000_040_000}, signatures: []})
+        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(32768), timestamp: 1_700_000_040_000}, signatures: []})
+
+        expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
+    })
+
+    test('a map of 32,769 entries is refused with "Rejected raw sync data"', async () => {
+        const logger = require('../../../src/logger')
+        logger.warn.mockClear()
+        const manager = new SubscriptionContractManager('contract-1')
+
+        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(32769), timestamp: 1_700_000_040_000}, signatures: []}, 'GPEER')
 
         expect(SubscriptionsSyncData).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({msg: 'Rejected raw sync data', contract: 'contract-1'}))
     })
 
-    test('a churned contract accepts the agreed set plus one tick of live triggers', async () => {
+    test('a restarted node takes an agreed map of 10,000 entries, whatever subscriptions it lists', async () => {
         const manager = new SubscriptionContractManager('contract-1')
-        //5000 subscriptions have ever triggered, only 10 are still live. A cap read off the live count would sit at the
-        //floor and reject this payload forever, freezing sync and firing every subscription by heartbeat every tick
-        manager.__lastSyncData = agreedSyncData(5000)
-        for (let i = 0; i < 10; i++)
-            manager.__subscriptions.set(BigInt(i), {id: BigInt(i), webhook: []})
 
-        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(5005), timestamp: 1_700_000_040_000}, signatures: []})
+        await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(10000), timestamp: 1_700_000_040_000}, signatures: []})
 
         expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
     })
 
-    test('a churned contract still refuses a payload above the derived cap', async () => {
+    test('the cap does not follow the agreed map or the live subscriptions', async () => {
         const manager = new SubscriptionContractManager('contract-1')
-        //the cap is 5000 agreed + 10 live, and no honest peer can produce a 5011th entry in a single tick
         manager.__lastSyncData = agreedSyncData(5000)
         for (let i = 0; i < 10; i++)
             manager.__subscriptions.set(BigInt(i), {id: BigInt(i), webhook: []})
 
         await manager.trySetRawSyncData({data: {syncData: syncDataOfSize(5011), timestamp: 1_700_000_040_000}, signatures: []})
 
-        expect(SubscriptionsSyncData).not.toHaveBeenCalled()
+        expect(SubscriptionsSyncData).toHaveBeenCalledTimes(1)
+    })
+})
+
+describe('the ids active in the contract', () => {
+    const rawEvent = (topic, value) => ({topic: ['subscriptions', topic], value, timestamp: 1})
+
+    async function process(manager, events) {
+        getLastContractEvents.mockResolvedValue({events, lastLedger: 101})
+        manager.__lastLedger = 100
+        await manager.processLastEvents()
+    }
+
+    test('a subscription whose source the node has no provider for is active, and is not in the node\'s own list', () => {
+        dataSourcesManager.has.mockImplementation(source => source !== 'forex')
+        const manager = new SubscriptionContractManager('contract-1')
+
+        manager.__applySubscriptionsData([
+            makeRawSubscription({id: 1n}),
+            makeRawSubscription({id: 2n, base: {source: 'forex', asset: 'EUR'}}),
+            makeRawSubscription({id: 3n, status: 1})
+        ])
+
+        expect([...manager.activeSubscriptionIds].sort()).toEqual(['1', '2'])
+        expect(manager.subscriptions.map(s => s.id)).toEqual([1n])
+    })
+
+    test('a created event for a source the node has no provider for makes its id active and adds no subscription', async () => {
+        dataSourcesManager.has.mockImplementation(source => source !== 'forex')
+        const manager = new SubscriptionContractManager('contract-1')
+        manager.__isInitialized = true
+
+        await process(manager, [rawEvent('created', [9n, makeRawSubscription({base: {source: 'forex', asset: 'EUR'}})])])
+
+        expect([...manager.activeSubscriptionIds]).toEqual(['9'])
+        expect(manager.subscriptions).toEqual([])
+    })
+
+    test('created and deposited add an id, suspended and cancelled delete it', async () => {
+        const manager = new SubscriptionContractManager('contract-1')
+        manager.__isInitialized = true
+
+        await process(manager, [rawEvent('created', [7n, makeRawSubscription()]), rawEvent('created', [8n, makeRawSubscription()])])
+        expect([...manager.activeSubscriptionIds].sort()).toEqual(['7', '8'])
+
+        await process(manager, [rawEvent('suspended', [7n]), rawEvent('cancelled', 8n)])
+        expect(manager.activeSubscriptionIds.size).toBe(0)
+
+        await process(manager, [rawEvent('deposited', [7n, makeRawSubscription()])])
+        expect([...manager.activeSubscriptionIds]).toEqual(['7'])
+    })
+
+    test('a full reload rebuilds the set', () => {
+        const manager = new SubscriptionContractManager('contract-1')
+        manager.__applySubscriptionsData([makeRawSubscription({id: 1n}), makeRawSubscription({id: 2n})])
+        manager.__applySubscriptionsData([makeRawSubscription({id: 3n})])
+
+        expect([...manager.activeSubscriptionIds]).toEqual(['3'])
     })
 })
 

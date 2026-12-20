@@ -97,6 +97,24 @@ async function propose(ctx, nextRaw, {initiator, voters, rejecters = [], timesta
 }
 
 /**
+ * Approves the applied config as the operator of a node. A node adopts a config only when its own operator approved
+ * it (the approval counts by the node's own key) and a majority did: of the node set of the config the node holds,
+ * or, for a joining node that holds none, of the applied config's own node set. The orchestrator matches the vote by
+ * config and the timestamp it stored for it, and refuses a second approval by the same key, so a key that already
+ * approved sends nothing
+ * @param {object} ctx - runner context
+ * @param {object} keypair - key of the node's operator
+ * @returns {Promise<object>}
+ */
+async function approveCurrent(ctx, keypair) {
+    const {raw, item} = await current(ctx)
+    const pubkey = keypair.publicKey()
+    if ((item.signatures || []).some(s => s.pubkey === pubkey && !s.rejected))
+        return item
+    return ctx.orch.submit(keypair, raw, {timestamp: item.timestamp})
+}
+
+/**
  * Whether the orchestrator refused a vote change because a round of the PENDING update is in flight; the same vote is
  * accepted once the round is over
  * @param {Error} err - submit error
@@ -302,6 +320,7 @@ module.exports = {
     runningMembers,
     vote,
     propose,
+    approveCurrent,
     withdraw,
     isRoundRefusal,
     waitPending,

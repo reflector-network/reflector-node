@@ -131,3 +131,114 @@ describe('logger cleanup', () => {
         expect(ipv6).not.toContain('85a3')
     })
 })
+
+describe('a URL followed directly by a private key', () => {
+    const {redactString} = require('../src/utils/log-redaction')
+
+    test('loses the key', () => {
+        const result = redactString('https://h/x-----BEGIN RSA PRIVATE KEY-----MIIabcdef-----END RSA PRIVATE KEY-----')
+        expect(result).not.toContain('MII')
+        expect(result).toContain('https://h')
+    })
+})
+
+describe('redaction is bounded in time', () => {
+    const {redactString, maxRedactedLength} = require('../src/utils/log-redaction')
+    const seed = 'S' + 'A'.repeat(55)
+    const pemKey = '-----BEGIN RSA PRIVATE KEY-----\n' + 'MIIEpAIBAAKCAQEA'.repeat(8) + '\n-----END RSA PRIVATE KEY-----'
+    const longLength = 20000
+
+    /**
+     * @param {string} unit - text to repeat
+     * @param {number} length - length of the result
+     * @returns {string}
+     */
+    function repeatTo(unit, length) {
+        return unit.repeat(Math.ceil(length / unit.length)).substring(0, length)
+    }
+
+    it('a string of 8,192 characters is not changed by the cut; one of 8,193 is cut with the mark', () => {
+        expect(maxRedactedLength).toBe(8192)
+        const whole = 'x'.repeat(8192)
+        expect(redactString(whole)).toBe(whole)
+        const cut = redactString('x'.repeat(8193))
+        expect(cut).toBe('x'.repeat(8192) + ' [1 characters cut]')
+    })
+
+    const kinds = {
+        'numbers': '1234567890',
+        'key headers': '-----BEGIN RSA PRIVATE KEY-----',
+        'hex text': 'a1:',
+        'urls': 'http://'
+    }
+    it.each(Object.entries(kinds))('a long string of %s is handled within the time limit', (name, unit) => {
+        for (const length of [longLength, 8192]) {
+            const text = repeatTo(unit, length)
+            const started = performance.now()
+            redactString(text)
+            const took = performance.now() - started
+            //the short input has a tighter limit
+            expect(took).toBeLessThan(length === longLength ? 50 : 10)
+        }
+    })
+
+    it('a cut text of repeated DER starts with a space at the cut finishes quickly', () => {
+        for (const unit of ['MII+', 'MII=']) {
+            //the cut keeps 8,192 characters and the last of them is a space
+            const text = repeatTo(unit, 8191) + ' ' + 'z'.repeat(100)
+            const started = performance.now()
+            redactString(text)
+            expect(performance.now() - started).toBeLessThan(10)
+        }
+    })
+
+    it('a secret inside a long string is redacted when it sits in the first 8,192 characters', () => {
+        const tail = 'z'.repeat(20000)
+        const secrets = [
+            [seed, seed],
+            [pemKey, 'MIIEpAIBAAKCAQEA'],
+            ['Bearer abc', 'abc'],
+            ['?apikey=xyz', 'xyz'],
+            ['10.1.2.3', '1.2.'],
+            ['2001:db8:85a3::8a2e:370:7334', '85a3']
+        ]
+        for (const [secret, leaked] of secrets) {
+            const out = redactString(`before ${secret} after ${tail}`)
+            expect(out).not.toContain(leaked)
+            expect(out).toMatch(/\[\d+ characters cut]$/)
+        }
+    })
+
+    it('a secret that straddles the cut leaves nothing of itself', () => {
+        const seedAt = 'x'.repeat(8180 - 1) + ' ' + seed + ' ' + 'y'.repeat(100)
+        expect(redactString(seedAt)).not.toContain(seed.substring(0, 12))
+        const {privateKey} = require('crypto').generateKeyPairSync('rsa', {modulusLength: 2048})
+        const pem = privateKey.export({type: 'pkcs8', format: 'pem'}).trim()
+        //the key starts at 8,000 and its END marker lies past the cut; only its first body line starts with MII, so the
+        //tail rule has to hide the other lines
+        const keyAt = 'x'.repeat(8000 - 1) + ' ' + pem + ' ' + 'y'.repeat(100)
+        expect(keyAt.indexOf('-----END')).toBeGreaterThan(8192)
+        const out = redactString(keyAt)
+        const lines = pem.split('\n').slice(1, -1)
+        expect(lines.length).toBeGreaterThan(10)
+        for (const line of lines)
+            expect(out).not.toContain(line)
+        //a base64 DER key that starts 30 characters before the cut
+        const derAt = 'x'.repeat(8192 - 31) + ' MII' + 'A'.repeat(27) + 'B'.repeat(200)
+        expect(redactString(derAt)).not.toContain('MII')
+    })
+
+    it('an address that touches a letter or an underscore is still masked', () => {
+        expect(redactString('ip10.1.2.3')).toBe('ip10.***.***.3')
+        expect(redactString('host_10.1.2.3')).toBe('host_10.***.***.3')
+    })
+
+    it('many short strings in one record stay whole', () => {
+        const record = {}
+        for (let i = 0; i < 2000; i++)
+            record['k' + i] = 'reserve ' + String(i).padStart(8, '0')
+        const out = cleanup({msg: record})
+        for (let i = 0; i < 2000; i++)
+            expect(out.msg['k' + i]).toBe(record['k' + i])
+    })
+})

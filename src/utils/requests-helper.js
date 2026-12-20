@@ -2,7 +2,11 @@ const https = require('https')
 const http = require('http')
 const net = require('net')
 const {default: axios} = require('axios')
-const {resolveAndValidate, isPrivateIP} = require('./ssrf-validator')
+const {resolveAndValidate, isPrivateIP, privateAddressMessage} = require('./ssrf-validator')
+const {signRequest, verifyAnswer, parseBody} = require('./gateway-signature')
+//the module object, so that a test can observe the call
+const batchEncryption = require('./batch-encryption')
+const {deriveBatchKey, encryptBatch, batchOverhead} = batchEncryption
 
 const defaultAgentOptions = {keepAlive: true, maxSockets: 50, noDelay: true}
 
@@ -61,7 +65,7 @@ function pinnedLookup(resolvedIp) {
     return function lookup(hostname, options, callback) {
         const done = typeof options === 'function' ? options : callback
         if (isPrivateIP(resolvedIp))
-            return done(timeoutError(`SSRF blocked: ${hostname} pinned to private IP ${resolvedIp}`, 'Host resolves to a private address'))
+            return done(timeoutError(`SSRF blocked: ${hostname} pinned to private IP ${resolvedIp}`, privateAddressMessage))
         //Node >= 20 calls the agent lookup with {all: true}
         if (options && typeof options !== 'function' && options.all)
             return done(null, [{address: resolvedIp, family}])
@@ -69,14 +73,119 @@ function pinnedLookup(resolvedIp) {
     }
 }
 
+//the batch key of the key last used: it is derived once, and a new key derives a new one
+let cachedBatchKey = null
+
+/**
+ * @param {string} key - gateway key the body is encrypted for
+ * @returns {Buffer} the batch key derived from it
+ */
+function getBatchKey(key) {
+    if (cachedBatchKey?.key !== key)
+        cachedBatchKey = {key, batchKey: deriveBatchKey(key)}
+    return cachedBatchKey.batchKey
+}
+
+//the metrics key of the key last used, as the batch key above
+let cachedMetricsKey = null
+
+/**
+ * @param {string} key - gateway key the answer is encrypted with
+ * @returns {Buffer} the metrics key derived from it
+ */
+function getMetricsKey(key) {
+    if (cachedMetricsKey?.key !== key)
+        cachedMetricsKey = {key, metricsKey: batchEncryption.deriveMetricsKey(key)}
+    return cachedMetricsKey.metricsKey
+}
+
+/**
+ * Signs a validated request to a gateway in place of sending the key. The signature covers the bytes that are sent, so
+ * the body is serialised here and not by the http client.
+ * @param {any} request - validated request being built
+ * @param {{key: string, target: string, encryptBody: (boolean|undefined)}} gatewaySignature - the key, the path below the gateway's
+ * base url, and whether the body is sent encrypted with a key derived from the key (the signature then covers the
+ * encrypted bytes)
+ * @returns {string} the signature of the request, which the answer has to be signed over
+ */
+function signGatewayRequest(request, gatewaySignature) {
+    let body = request.data === undefined ? undefined : Buffer.from(JSON.stringify(request.data))
+    const encrypted = !!(body && gatewaySignature.encryptBody)
+    if (encrypted)
+        body = encryptBatch(getBatchKey(gatewaySignature.key), body)
+    const signed = signRequest(gatewaySignature.key, request.method || 'GET', gatewaySignature.target, body)
+    request.headers = {...request.headers, ...signed}
+    if (body) {
+        request.data = body
+        request.headers['content-type'] = encrypted ? 'application/octet-stream' : 'application/json'
+        //the one limit that grows: the bytes encryption adds to a body that fits
+        if (encrypted)
+            request.maxBodyLength = maxResponseSize + batchOverhead
+    }
+    //the answer is verified over its bytes, and before its status counts
+    request.responseType = 'arraybuffer'
+    request.validateStatus = () => true
+    return signed['x-gateway-signature']
+}
+
+/**
+ * Turns a gateway's answer to a signed request into what an unsigned request would have returned: the parsed body for
+ * a 2xx, a failure for any other status. An answer without a valid signature may not be the gateway's at all. A 2xx
+ * answer of content type application/octet-stream, which only the answer to /metrics has, is a metrics answer: it is
+ * opened with the metrics key of the gateway key, after its signature was verified over the bytes as received.
+ * @param {any} response - axios response with the body as bytes
+ * @param {string} key - gateway validation key
+ * @param {string} requestSignature - the signature the request was sent with
+ * @throws {Error} when the answer is not signed, or signed with an error status, or is an encrypted metrics answer that
+ * cannot be opened (safeMessage 'Gateway metrics answer could not be decrypted')
+ */
+function acceptSignedAnswer(response, key, requestSignature) {
+    const body = Buffer.from(response.data)
+    if (!verifyAnswer(key, requestSignature, response.status, body, response.headers['x-gateway-signature'])) {
+        let safeMessage = 'Gateway answer is not signed'
+        if (response.status === 407) {
+            //how a gateway refuses a request. It cannot sign that, so the time it reports is a hint for the log and
+            //nothing more: clocks more than 120 s apart are the usual reason
+            safeMessage = 'Gateway refused the signed request'
+            const {now} = Object(parseBody(body))
+            if (Number.isFinite(now))
+                safeMessage += `; its clock differs from this node's by ${Math.round(Math.abs(now - Date.now()) / 1000)} s`
+        }
+        const error = timeoutError(`Unverified gateway answer with status ${response.status}`, safeMessage)
+        //the status of an answer that proves nothing, for a caller that has to tell a refusal from an unreachable gateway
+        error.gatewayStatus = response.status
+        throw error
+    }
+    if (response.status < 200 || response.status >= 300) {
+        const error = new Error(`Request failed with status code ${response.status}`)
+        error.response = response
+        throw error
+    }
+    //decided by the content type, and only after the signature has been checked on the bytes as received
+    if (String(response.headers['content-type'] || '').split(';')[0].trim().toLowerCase() === 'application/octet-stream') {
+        let plain
+        try {
+            plain = batchEncryption.decryptMetrics(getMetricsKey(key), body)
+        } catch (e) {
+            //nothing of the body or of the crypto error travels on
+            throw timeoutError('Gateway answer could not be decrypted', 'Gateway metrics answer could not be decrypted')
+        }
+        response.data = parseBody(plain)
+        return
+    }
+    response.data = parseBody(body)
+}
+
 /**
  * @param {string} url - request url
- * @param {any} [options] - request options; `validateSsrf` turns on address pinning, the deadline and the egress limits
+ * @param {any} [options] - request options; `validateSsrf` turns on address pinning, the deadline and the egress
+ * limits; with it, `gatewaySignature` ({key, target, encryptBody}) signs the request for a gateway instead of sending the key and
+ * accepts only a signed answer; with `encryptBody` the body is sent encrypted
  * @returns {Promise<any>}
  * @protected
  */
 async function makeRequest(url, options = {}) {
-    const {validateSsrf, ...axiosOptions} = options
+    const {validateSsrf, gatewaySignature, ...axiosOptions} = options
 
     axiosOptions.url = url
     if (axiosOptions.timeout === undefined)
@@ -126,7 +235,12 @@ async function makeRequest(url, options = {}) {
         //off the agents above and the pinned lookup with them - the proxy would resolve the hostname itself - so it
         //is deliberately ignored here
         request.proxy = false
-        return await axios.request(request)
+        if (!gatewaySignature)
+            return await axios.request(request)
+        const requestSignature = signGatewayRequest(request, gatewaySignature)
+        const response = await axios.request(request)
+        acceptSignedAnswer(response, gatewaySignature.key, requestSignature)
+        return response
     } catch (e) {
         throw asSafeError(e, controller.signal)
     } finally {
@@ -154,5 +268,7 @@ function loggableHost(url) {
 module.exports = {
     makeRequest,
     pinnedLookup,
-    loggableHost
+    loggableHost,
+    //the most a validated request sends or reads, in bytes
+    maxValidatedBodySize: maxResponseSize
 }

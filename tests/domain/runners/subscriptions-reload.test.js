@@ -1,5 +1,5 @@
 /*eslint-disable no-undef */
-jest.mock('../../../src/domain/container', () => ({settingsManager: null, validSymbols: {src: '*'}}))
+jest.mock('../../../src/domain/container', () => ({settingsManager: null}))
 jest.mock('../../../src/domain/nodes/nodes-manager', () => ({broadcast: jest.fn(() => Promise.resolve()), sendTo: jest.fn()}))
 jest.mock('../../../src/domain/statistics-manager', () => ({
     setLastProcessedTimestamp: jest.fn(),
@@ -11,7 +11,8 @@ jest.mock('../../../src/domain/data-sources-manager', () => ({
     isStellarSource: jest.fn(() => false)
 }))
 jest.mock('../../../src/domain/prices/price-manager', () => ({
-    getPricesForPair: jest.fn(() => Promise.resolve({price: 100n, decimals: 7}))
+    getPricesForPair: jest.fn(() => Promise.resolve({price: 100n, decimals: 7})),
+    readSidesData: jest.fn(() => Promise.resolve(new Map()))
 }))
 //the node's rpc reads; the runner, the processor and the subscriptions manager all run for real on top of them
 jest.mock('../../../src/utils/rpc-helper', () => ({
@@ -32,7 +33,7 @@ jest.mock('@reflector/reflector-shared', () => ({
 const {Keypair} = require('@stellar/stellar-sdk')
 const shared = require('@reflector/reflector-shared')
 const {getEventsLedgerInfo, getLastContractEvents, getAccount} = require('../../../src/utils/rpc-helper')
-const {getPricesForPair} = require('../../../src/domain/prices/price-manager')
+const {getPricesForPair, readSidesData} = require('../../../src/domain/prices/price-manager')
 const container = require('../../../src/domain/container')
 const {getManager} = require('../../../src/domain/subscriptions/subscriptions-data-manager')
 const SubscriptionsRunner = require('../../../src/domain/runners/subscriptions-runner')
@@ -105,7 +106,13 @@ beforeEach(() => {
     const keypair = Keypair.random()
     container.settingsManager = {
         appConfig: {keypair, publicKey: keypair.publicKey()},
-        config: {nodes: new Map([[keypair.publicKey(), {pubkey: keypair.publicKey()}]])},
+        config: {
+            nodes: new Map([[keypair.publicKey(), {pubkey: keypair.publicKey()}]]),
+            //an oracle of the source `src` lists BTC, and USD is that source's base asset, so both subscriptions are served
+            contracts: new Map([['oracle', {
+                contractId: 'oracle', type: 'oracle', dataSource: 'src', baseAsset: new shared.Asset(2, 'USD'), assets: [new shared.Asset(2, 'BTC')]
+            }]])
+        },
         clusterSecretObject: null,
         getContractConfig: () => ({contractId: CONTRACT_ID, admin: keypair.publicKey(), fee: 100}),
         getBlockchainConnectorSettings: () => ({networkPassphrase: 'Test SDF Network ; September 2015', sorobanRpc: ['http://rpc.invalid']})
@@ -189,6 +196,39 @@ describe('the first tick after boot reloads every subscription past the tick bud
         expect(runner.__buildAndSubmitTransaction).not.toHaveBeenCalled()
         expect(getManager(CONTRACT_ID).__lastLedger).toBe(500)
     })
+})
+
+describe('a node that lacks data of the round reads the data again, never the events', () => {
+    test('the events are read once, the data at T + 20 s and again at T + 45 s, and the round builds then', async () => {
+        const runner = makeRunner()
+        //the reload tick gives the manager its two subscriptions
+        const reloadTick = startWorker(runner, TICK)
+        await jest.advanceTimersByTimeAsync(45_001)
+        expect(reloadTick.outcome).toBe(false)
+
+        const next = TICK + 60_000
+        jest.setSystemTime(next + DELAY)
+        getLastContractEvents.mockClear()
+        getLastContractEvents.mockResolvedValue({events: [], lastLedger: 800})
+        readSidesData.mockClear()
+        readSidesData.mockRejectedValueOnce(Object.assign(new Error('This node does not hold 1 samples of the chosen set'), {code: 'ROUND_DATA_NOT_HELD'}))
+        const tick = startWorker(runner, next)
+        await jest.advanceTimersByTimeAsync(100)
+        expect(tick.outcome).toBe('pending')
+        expect(readSidesData).toHaveBeenCalledTimes(1)
+        expect(runner.__buildAndSubmitTransaction).not.toHaveBeenCalled()
+
+        await jest.advanceTimersByTimeAsync(25_000)
+        await settle(tick)
+
+        expect(tick.outcome).toBe(true)
+        expect(getLastContractEvents).toHaveBeenCalledTimes(1)
+        expect(readSidesData).toHaveBeenCalledTimes(2)
+        //the trigger on the round's own envelope, then the charge
+        const calls = runner.__buildAndSubmitTransaction.mock.calls
+        expect(calls).toHaveLength(2)
+        expect(calls[0].slice(2)).toEqual([100, next, DELAY])
+    }, 10_000) //settle()'s own real-time budget is 5 s
 })
 
 describe('SubscriptionsRunner scheduling [N-1]', () => {

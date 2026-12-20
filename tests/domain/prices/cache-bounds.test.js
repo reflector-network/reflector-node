@@ -55,6 +55,13 @@ function useLocalKey() {
 }
 
 /**
+ * A getAssets that fails, so the key list of this node cannot be built
+ */
+function failingGetAssets() {
+    throw new Error('assets are not loaded yet')
+}
+
+/**
  * @param {string} code - base asset code, which spells the key `exchanges_<code>`
  * @returns {object} one raw cache item as a peer serialises it
  */
@@ -301,16 +308,15 @@ describe('cache bounds', () => {
             local.exchanges_USD[now - i * minute] = peerItem('USD')
         tm.addSyncData(peer, local)
 
-        //the peer's own cache stays at its key cap and keeps the key that is read
+        //the peer's cache holds only the key the config makes
         const peerKeys = tm.__trades.__trades.get(peer).getKeys()
-        expect(peerKeys).toHaveLength(32)
-        expect(peerKeys).toContain('exchanges_USD')
+        expect(peerKeys).toEqual(['exchanges_USD'])
         //one sync item per minute of the read key and none for the 384,000 junk items; without the filter this is
         //384,120 items and 384,121 armed timers
         expect(tm.__timestamps.size).toBe(120)
         expect(countSyncItems(tm)).toBe(120)
         expect([...tm.__timestamps.values()].every(keyData => [...keyData.keys()].join() === 'exchanges_USD')).toBe(true)
-        expect(jest.getTimerCount()).toBe(121) //120 sync items and the cleanup worker
+        expect(jest.getTimerCount()).toBe(122) //120 sync items, the cleanup worker and the peer's one refusal summary
         //the payload input is untouched: the peer's row for the read key is there to read
         expect(tm.__trades.getTradesData('exchanges_USD', now - minute, [new Asset(2, 'BTC')]).get(peer))
             .toEqual([[{volume: 1n, quoteVolume: 2n, source: 'binance'}]])
@@ -319,15 +325,16 @@ describe('cache bounds', () => {
     test('a sync entry opened after the data arrived credits every node already holding the minute', () => {
         const now = 100_000 * minute
         jest.useFakeTimers({now})
-        //no contract lists exchanges_USD yet, so neither feed registers a sync entry for it
-        container.settingsManager.config.contracts = new Map()
-        container.settingsManager.getAssets = () => []
+        //the key list of this node fails to build, so neither feed registers a sync entry for exchanges_USD
+        useLocalKey()
+        container.settingsManager.getAssets = failingGetAssets
         const tm = new TradesManager()
         container.tradesManager = tm
         const ts = now - minute
         tm.addSyncData(self, {exchanges_USD: {[ts]: peerItem('USD')}})
         tm.addSyncData(peer, {exchanges_USD: {[ts]: peerItem('USD')}})
         expect(tm.__timestamps.size).toBe(0)
+        container.settingsManager.getAssets = () => [new Asset(2, 'BTC')]
 
         //the first read opens the entry; both nodes already presented, so it resolves without waiting out the deadline
         const item = tm.__getOrAddTimestampSync('exchanges_USD', ts)
@@ -444,8 +451,8 @@ describe('cache bounds', () => {
         const item = tm.__getOrAddTimestampSync('exchanges_USD', ts)
         item.add(self)
         expect(item.isProcessed).toBe(false)
-        //the contract is removed, and re-added a moment later, while the peer's frame arrives
-        container.settingsManager.config.contracts = new Map()
+        //the key list fails to build for a moment while the peer's frame arrives
+        container.settingsManager.getAssets = failingGetAssets
 
         tm.addSyncData(peer, {exchanges_USD: {[ts]: peerItem('USD')}, exchanges_EUR: {[ts]: peerItem('EUR')}})
 
@@ -502,9 +509,19 @@ describe('per-peer byte budget', () => {
         const map = new AssetsMap('exchanges', new Asset(2, 'USD'), [new Asset(2, 'BTC'), new Asset(2, 'ETH')])
         const trades = [[{volume: '12345', quoteVolume: '678', source: 'binance'}], []]
 
-        //one item, two assets of 3 characters, one entry of 5 + 3 digits and a 7-character source, strings at 2 bytes
-        expect(estimateItemBytes(map, trades)).toBe(256 + 2 * (96 + 2 * 3) + (136 + Math.ceil((5 + 3) / 2) + 2 * 7))
-        expect(estimateItemBytes(map, trades)).toBe(614)
+        //one item with a 9-character source, two assets of 3 characters, one entry of 5 + 3 digits and a 7-character
+        //source, strings at 2 bytes
+        expect(estimateItemBytes(map, trades)).toBe(256 + 2 * 9 + 2 * (96 + 2 * 3) + (136 + Math.ceil((5 + 3) / 2) + 2 * 7))
+        expect(estimateItemBytes(map, trades)).toBe(632)
+    })
+
+    test('the estimate counts the item source, two bytes a character', () => {
+        //the test uses a 40-character source; the estimate is linear in its length, whatever length the config names
+        const longSource = 's'.repeat(40)
+        const estimate = source => estimateItemBytes(new AssetsMap(source, new Asset(2, 'USD'), [new Asset(2, 'BTC')]), [[]])
+
+        expect(estimate(longSource) - estimate('s')).toBe(2 * 39)
+        expect(estimate('\u4e00'.repeat(3301)) - estimate('\u4e00')).toBe(2 * 3300)
     })
 
     test('codes and sources are charged two bytes a character, what V8 takes for a string past Latin-1', () => {
@@ -531,7 +548,7 @@ describe('per-peer byte budget', () => {
                 trades.push(peer, `exchanges_K${String(k).padStart(2, '0')}`, map, (1000 + m) * minute, [])
 
         const cache = trades.__trades.get(peer)
-        expect(itemBytes).toBe(4_157_592)
+        expect(itemBytes).toBe(4_157_610)
         expect(fits).toBe(24)
         expect(cache.bytes).toBe(fits * itemBytes)
         expect([...cache.getAll().values()].reduce((count, keyData) => count + keyData.size, 0)).toBe(fits)
@@ -642,7 +659,7 @@ describe('per-peer byte budget', () => {
         const cache = trades.__trades.get(peer)
         expect([...cache.getAll().values()].reduce((count, keyData) => count + keyData.size, 0)).toBe(480)
         expect(cache.bytes).toBe(480 * estimateItemBytes(assetsMap, rows))
-        expect(cache.bytes).toBe(56_945_280)
+        expect(cache.bytes).toBe(56_953_920)
         expect(cache.bytes / maxPeerCacheBytes).toBeLessThan(0.6)
     })
 })

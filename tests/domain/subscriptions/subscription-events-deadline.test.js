@@ -1,6 +1,5 @@
 /*eslint-disable no-undef */
 jest.mock('../../../src/domain/container', () => ({
-    validSymbols: {src: '*'},
     settingsManager: {
         clusterSecretObject: null,
         getBlockchainConnectorSettings: () => ({sorobanRpc: ['rpc']})
@@ -15,7 +14,7 @@ jest.mock('../../../src/utils/rpc-helper', () => ({
     getEventsLedgerInfo: jest.fn()
 }))
 jest.mock('../../../src/utils/crypto-helper', () => ({decrypt: jest.fn()}))
-jest.mock('../../../src/utils/ssrf-validator', () => ({validateWebhookUrl: jest.fn()}))
+jest.mock('../../../src/utils/ssrf-validator', () => ({validateSubscriberWebhookUrl: jest.fn()}))
 jest.mock('@reflector/reflector-shared', () => ({
     getSubscriptions: jest.fn(),
     getSubscriptionsContractState: jest.fn(),

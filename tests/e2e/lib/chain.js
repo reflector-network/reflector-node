@@ -1,6 +1,6 @@
 const {createHash} = require('crypto')
 const {rpc, xdr, Account, Address, Asset, Keypair, Operation, TransactionBuilder, FeeBumpTransaction, scValToNative} = require('@stellar/stellar-sdk')
-const {getContractState, getContractInstance, getNativeStorage} = require('@reflector/reflector-shared')
+const {getContractState, getOracleContractState, getContractInstance, getNativeStorage} = require('@reflector/reflector-shared')
 const {settings} = require('./env')
 
 const server = () => new rpc.Server(settings.sorobanRpc[0])
@@ -112,6 +112,16 @@ async function recentTransactions(accountId, {since = 0, limit = 100, knownPubke
 async function contractState(contractId) {
     const state = await getContractState(contractId, settings.sorobanRpc)
     return {...state, lastTimestamp: Number(state.lastTimestamp)}
+}
+
+/**
+ * @param {string} contractId - price oracle or beam
+ * @returns {Promise<object>} its state, with `expiration`: per asset, the time (ms) its feed is paid until; a beam holds
+ * 0 for a feed nobody paid for
+ */
+async function oracleState(contractId) {
+    const state = await getOracleContractState(contractId, settings.sorobanRpc)
+    return {...state, lastTimestamp: Number(state.lastTimestamp), expiration: state.expiration.map(Number)}
 }
 
 /**
@@ -240,6 +250,7 @@ module.exports = {
     getTransaction,
     recentTransactions,
     contractState,
+    oracleState,
     instanceStorage,
     simulate,
     fundAccount,

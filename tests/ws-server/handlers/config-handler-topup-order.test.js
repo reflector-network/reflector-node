@@ -64,26 +64,28 @@ function sign(raw, i, nonce) {
 const envelope = (config, signatures, timestamp) => ({config, signatures, timestamp, allowEarlySubmission: false})
 
 //O runs before P. P is applied by 3 of 5 at T; Q, the next proposal, is signed by 3 of 5 at T+5 min; operators 3 and 4
-//then top up P at T+10 min, after Q was signed (measured as G3 "topup-after-Q-signed")
+//then top up P at T+10 min, after Q was signed (an order that was measured, not assumed)
 const O = rawConfig({decimals: 14})
 const P = rawConfig({decimals: 16})
 const Q = rawConfig({decimals: 17})
 const pSignatures = [0, 1, 2].map(i => sign(P, i, T0 + i * 1000))
 const qSignatures = [0, 1, 2].map(i => sign(Q, i, T + 5 * minute + i * 1000))
 const pToppedUp = [...pSignatures, sign(P, 3, T + 10 * minute), sign(P, 4, T + 10 * minute + 1000)]
+//the operator approves Q a minute after topping P up
+const qWith = self => [...qSignatures, sign(Q, self, T + 11 * minute)]
 const hashOf = raw => new Config(raw).getHash()
 
 /**
  * A node process with nothing but its home: the real SettingsManager and ConfigHandler over the mocked nonce store
  * @param {number} self - index of this node's key
- * @param {object} options - the config the node runs, and the operator's clusterConfigHash pin
+ * @param {object} options - the config the node runs
  * @returns {SettingsManager}
  */
-function startNode(self, {current = null, clusterConfigHash} = {}) {
+function startNode(self, {current = null} = {}) {
     for (const key of Object.keys(nonceManager.mockNonces))
         delete nonceManager.mockNonces[key]
     const settingsManager = new SettingsManager()
-    settingsManager.appConfig = {publicKey: kps[self].publicKey(), clusterConfigHash}
+    settingsManager.appConfig = {publicKey: kps[self].publicKey()}
     settingsManager.config = current ? new Config(current) : null
     settingsManager.pendingConfig = null
     container.settingsManager = settingsManager
@@ -100,9 +102,9 @@ async function receive(currentConfig, pendingConfig) {
 
 const roles = [
     //a node that was offline across P; its operator topped P up after Q was signed
-    ['a node offline across P', () => startNode(3, {current: O})],
-    //a node joining the cluster P admitted, anchored to P; its operator topped P up after Q was signed
-    ['a joiner anchored to P', () => startNode(4, {clusterConfigHash: hashOf(P)})]
+    ['a node offline across P', 3, () => startNode(3, {current: O})],
+    //a node joining the cluster P admitted; its operator topped P up after Q was signed
+    ['a joiner', 4, () => startNode(4)]
 ]
 
 describe('a top-up of the running config signed after the next proposal', () => {
@@ -127,27 +129,28 @@ describe('a top-up of the running config signed after the next proposal', () => 
             fs.rmSync(path.join(container.homeDir, file), {force: true})
     })
 
-    test.each(roles)('%s adopts P from the echo and schedules Q', async (_, start) => {
+    test.each(roles)('%s adopts P from the echo and schedules Q', async (_, self, start) => {
         const settingsManager = start()
 
-        await receive(envelope(P, pToppedUp, T), envelope(Q, qSignatures, T2))
+        await receive(envelope(P, pToppedUp, T), envelope(Q, qWith(self), T2))
 
         expect(settingsManager.config.getHash()).toBe(hashOf(P))
         expect(settingsManager.pendingConfig?.config.getHash()).toBe(hashOf(Q))
         //the floors are P's earliest counted signature, which Q's signatures all follow
-        expect(nonceManager.mockNonces.pendingConfig).toBe(T0)
+        expect(nonceManager.mockNonces.config).toBe(T0)
         expect(nonceManager.mockNonces.configFloor).toBe(T0)
+        expect(nonceManager.mockNonces.pendingConfig).toBe(T + 11 * minute)
         expect(logger.error).not.toHaveBeenCalledWith(expect.objectContaining({msg: expect.stringContaining('superseded')}))
     })
 
-    test.each(roles)('%s adopts Q as the current config once Q lands without it', async (_, start) => {
+    test.each(roles)('%s adopts Q as the current config once Q lands without it', async (_, self, start) => {
         const settingsManager = start()
-        await receive(envelope(P, pToppedUp, T), envelope(Q, qSignatures, T2))
+        await receive(envelope(P, pToppedUp, T), envelope(Q, qWith(self), T2))
         //this node's own top-up is not stored as its CONFIG nonce: it postdates Q, and Q would be refused against it
         const configNonceAfterP = nonceManager.mockNonces.config
 
         jest.spyOn(Date, 'now').mockReturnValue(T2 + 30_000)
-        await receive(envelope(Q, qSignatures, T2))
+        await receive(envelope(Q, qWith(self), T2))
 
         expect(settingsManager.config.getHash()).toBe(hashOf(Q))
         expect(logger.warn).not.toHaveBeenCalledWith(expect.objectContaining({msg: 'Refusing the current config'}))
@@ -155,14 +158,14 @@ describe('a top-up of the running config signed after the next proposal', () => 
         expect(nonceManager.mockNonces.configFloor).toBe(T + 5 * minute)
     })
 
-    test.each(roles)('%s still refuses a replayed proposal signed just before P\'s earliest counted signature', async (_, start) => {
+    test.each(roles)('%s still refuses a replayed proposal signed just before P\'s earliest counted signature, its own approval included', async (_, self, start) => {
         const settingsManager = start()
         await receive(envelope(P, pToppedUp, T))
         expect(settingsManager.config.getHash()).toBe(hashOf(P))
 
         //R was signed by a majority and never landed; its latest signature is 1 ms before P's first
         const R = rawConfig({decimals: 13})
-        const replayed = [0, 1, 2].map(i => sign(R, i, T0 - 3 + i))
+        const replayed = [...[0, 1, 2].map(i => sign(R, i, T0 - 3 + i)), sign(R, self, T0 - 2)]
         await receive(envelope(P, pToppedUp, T), envelope(R, replayed, T2))
 
         expect(settingsManager.pendingConfig).toBeNull()
@@ -178,9 +181,9 @@ describe('a top-up of the running config signed after the next proposal', () => 
         const toppedUpFirst = [...pSignatures, sign(P, 3, T + 2 * minute), sign(P, 4, T + 2 * minute + 1000)]
         const settingsManager = startNode(3, {current: O})
 
-        await receive(envelope(P, toppedUpFirst, T), envelope(Q, qSignatures, T2))
+        await receive(envelope(P, toppedUpFirst, T), envelope(Q, qWith(3), T2))
 
         expect(settingsManager.pendingConfig?.config.getHash()).toBe(hashOf(Q))
-        expect(nonceManager.mockNonces.pendingConfig).toBe(T0)
+        expect(nonceManager.mockNonces.configFloor).toBe(T0)
     })
 })

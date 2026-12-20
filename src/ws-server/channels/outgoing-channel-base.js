@@ -3,6 +3,7 @@ const {v4: uuidv4} = require('uuid')
 const container = require('../../domain/container')
 const logger = require('../../logger')
 const ChannelBase = require('./channel-base')
+const {maxPayload} = require('../contstants')
 
 /**
  * Handles the ws channel and its events. Restarts on failure.
@@ -29,7 +30,10 @@ class OutgoingChannelBase extends ChannelBase {
     __connect() {
         this.__ws = new WebSocket(this.url,
             {
-                headers: {'pubkey': container.settingsManager.appConfig.publicKey, ...this.headers}
+                headers: {'pubkey': container.settingsManager.appConfig.publicKey, ...this.headers},
+                //the server's own frame cap, and no per-message compression (the client defaults are 100 MiB and on)
+                maxPayload,
+                perMessageDeflate: false
             })
         //start ping pong, if it's not connected in time, the connection will be closed
         this.__connectionTimeout = setTimeout(() => {

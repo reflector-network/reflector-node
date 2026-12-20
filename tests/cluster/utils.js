@@ -161,8 +161,7 @@ function generateAppConfig(secret, dataSources) {
         handshakeTimeout: 0,
         secret,
         dataSources,
-        orchestratorUrl: 'http://192.168.0.21:12274',
-        trace: true
+        orchestratorUrl: 'http://192.168.0.21:12274'
     }
 }
 
@@ -259,12 +258,6 @@ function generateConfig(systemAccount, contractConfigs, nodes, wasmHash, minDate
 
     return {
         decimals: 14,
-        baseAssets: {
-            exchanges: {
-                type: 2,
-                code: 'USD'
-            }
-        },
         systemAccount,
         contracts: contractConfigs,
         wasmHash,

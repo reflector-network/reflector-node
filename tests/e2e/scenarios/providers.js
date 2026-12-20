@@ -67,8 +67,8 @@ module.exports = [
         title: 'One node keeps a single exchanges provider',
         timeoutMs: 40 * 60000,
         requires: requireSource('exchanges'),
-        //one provider instead of five: whether a single dropped exchange contributes to these pairs depends on the
-        //market at the time, but four missing ones always change this node's volumes
+        //one provider instead of the default ten: whether a single dropped exchange contributes to these pairs depends
+        //on the market at the time, but nine missing ones always change this node's volumes
         run: ctx => minorityChange(ctx, 'exchanges', ['coinbase']),
         restore: restoreProviders
     },

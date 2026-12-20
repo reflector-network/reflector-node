@@ -3,10 +3,11 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const {Keypair} = require('@stellar/stellar-sdk')
+const {v4: uuidv4} = require('uuid')
 const {ContractTypes} = require('@reflector/reflector-shared')
 const ChannelTypes = require('../../../src/ws-server/channels/channel-types')
 const MessageTypes = require('../../../src/ws-server/handlers/message-types')
-const constants = require('../../../src/ws-server/contstants')
+const {oldShape, orchestratorText, orchestratorLockText, peerText} = require('../../../src/ws-server/handshake-texts')
 
 const createTempHome = () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reflector-handlers-test-'))
@@ -16,6 +17,12 @@ const createTempHome = () => {
 }
 
 describe('HandshakeRequestHandler', () => {
+    const own = Keypair.random()
+    const peer = Keypair.random().publicKey()
+    const id = uuidv4()
+    const orchestratorChannel = {type: ChannelTypes.ORCHESTRATOR, pubkey: null}
+    const outgoingChannel = {type: ChannelTypes.OUTGOING, pubkey: peer} //this node dialled the peer
+    const incomingChannel = {type: ChannelTypes.INCOMING, pubkey: peer} //the peer dialled this node
     let handler
     let container
 
@@ -24,7 +31,7 @@ describe('HandshakeRequestHandler', () => {
         container = require('../../../src/domain/container')
         const HandshakeRequestHandler = require('../../../src/ws-server/handlers/handshake-request-handler')
         handler = new HandshakeRequestHandler()
-        container.settingsManager = {appConfig: {keypair: Keypair.random()}}
+        container.settingsManager = {appConfig: {keypair: own, publicKey: own.publicKey()}}
     })
 
     test('allows all channel types and anonymous access', () => {
@@ -32,17 +39,43 @@ describe('HandshakeRequestHandler', () => {
         expect(handler.allowAnonymous).toBe(true)
     })
 
-    test('returns handshake response with signature', () => {
-        const authPayload = constants.payloadPrefix + 'payload-to-sign'
-        const result = handler.handle({}, {data: {payload: authPayload}})
+    test.each([
+        ['the orchestrator text on the orchestrator connection', orchestratorChannel, orchestratorText(id)],
+        ['the orchestrator lock text on the orchestrator connection', orchestratorChannel, orchestratorLockText(id)],
+        ['the old shape on the orchestrator connection', orchestratorChannel, oldShape(id)],
+        ['the peer text of a connection it dialled', outgoingChannel, peerText(peer, own.publicKey(), id)],
+        ['the old shape on a connection it dialled', outgoingChannel, oldShape(id)],
+        ['the peer text of a connection dialled to it', incomingChannel, peerText(own.publicKey(), peer, id)],
+        ['the old shape on a connection dialled to it', incomingChannel, oldShape(id)]
+    ])('signs %s with the node key', (_name, channel, text) => {
+        const result = handler.handle(channel, {data: {payload: text}})
 
-        expect(result).toBeDefined()
         expect(result.type).toBe(MessageTypes.HANDSHAKE_RESPONSE)
-        expect(result.data.signature).toMatch(/[0-9a-f]+/)
+        expect(own.verify(Buffer.from(text), Buffer.from(result.data.signature, 'hex'))).toBe(true)
+    })
+
+    test.each([
+        ['a peer text in the wrong order', incomingChannel, peerText(peer, own.publicKey(), id)],
+        ['the orchestrator text on a peer connection', incomingChannel, orchestratorText(id)],
+        ['a peer text on the orchestrator connection', orchestratorChannel, peerText(own.publicKey(), peer, id)],
+        ['a long text with the old prefix', outgoingChannel, 'reflector-node' + 'other-text-'.repeat(500)],
+        ['a text that is not a string', incomingChannel, {text: oldShape(id)}]
+    ])('refuses %s, and the error does not carry the text', (_name, channel, text) => {
+        let error = null
+        try {
+            handler.handle(channel, {data: {payload: text}})
+        } catch (err) {
+            error = err
+        }
+        expect(error).toBeInstanceOf(Error)
+        //the channel replies with this message and logs it: nothing of the text comes back or reaches the log
+        expect(error.message).toBe('Handshake text refused')
+        expect(error.stack).not.toContain(id)
+        expect(error.stack).not.toContain('other-text')
     })
 
     test('throws when payload is missing', () => {
-        expect(() => handler.handle({}, {data: {}})).toThrow('Payload is required')
+        expect(() => handler.handle(incomingChannel, {data: {}})).toThrow('Payload is required')
     })
 })
 
@@ -130,6 +163,7 @@ describe('StateHandler', () => {
         const syncRunner = new subscriptionsRunnerClass()
         syncRunner.broadcastSignatureTo = jest.fn()
         syncRunner.broadcastSyncData = jest.fn()
+        syncRunner.sendSyncDataTo = jest.fn()
         runnerManager.all.mockReturnValue([welcomeRunner, syncRunner])
         container.tradesManager = {sendTradesData: jest.fn()}
 
@@ -138,13 +172,20 @@ describe('StateHandler', () => {
 
         expect(welcomeRunner.broadcastSignatureTo).toHaveBeenCalledWith('pubkey')
         expect(syncRunner.broadcastSignatureTo).toHaveBeenCalledWith('pubkey')
-        expect(syncRunner.broadcastSyncData).toHaveBeenCalled()
+        expect(syncRunner.sendSyncDataTo).toHaveBeenCalledWith('pubkey')
+        expect(syncRunner.broadcastSyncData).not.toHaveBeenCalled()
         expect(container.tradesManager.sendTradesData).toHaveBeenCalledWith('pubkey')
     })
 
     test('throws when state is unsupported', () => {
         const handler = new StateHandler()
         expect(() => handler.handle({}, {data: {state: 999}})).toThrow('State 999 is not supported')
+        expect(() => handler.handle({}, {data: {state: 7}})).toThrow('State 7 is not supported')
+    })
+
+    test('does not put a state that is not a number into the error', () => {
+        const handler = new StateHandler()
+        expect(() => handler.handle({}, {data: {state: 'x'.repeat(1000)}})).toThrow(/^Unknown state is not supported$/)
     })
 })
 
@@ -267,7 +308,7 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
 
     test('returns gateway metadata when the request is valid', () => {
         const handler = new GatewaysGetHandler()
-        const payload = 'https://gateway.example.com?nonce=1'
+        const payload = 'gateways?nonce=1'
         const result = handler.handle({}, {
             data: {
                 signature: 'signature',
@@ -275,9 +316,45 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
             }
         })
 
-        expect(result).toEqual({urls: ['https://example.com'], challenge: 'challenge'})
+        expect(result).toEqual({urls: ['https://example.com'], challenge: 'challenge', signedOnly: false})
         expect(sharedMock.verifySignature).toHaveBeenCalled()
         expect(nonceManager.setNonce).toHaveBeenCalledWith('gateways', 1)
+    })
+
+    test('takes gateways?nonce=N, the form the orchestrator sends', () => {
+        const handler = new GatewaysGetHandler()
+        const result = handler.handle({}, {data: {signature: 'signature', data: {payload: 'gateways?nonce=7'}}})
+
+        expect(result).toEqual({urls: ['https://example.com'], challenge: 'challenge', signedOnly: false})
+        expect(nonceManager.setNonce).toHaveBeenCalledWith('gateways', 7)
+    })
+
+    test('takes the form with more query parameters', () => {
+        const handler = new GatewaysGetHandler()
+        handler.handle({}, {data: {signature: 'signature', data: {payload: 'gateways?a=1&nonce=5'}}})
+
+        expect(nonceManager.setNonce).toHaveBeenCalledWith('gateways', 5)
+    })
+
+    test.each([
+        ['nonce=7'],
+        ['gatewaysX?nonce=7'],
+        ['gateways/x?nonce=7'],
+        [{nonce: 7}]
+    ])('refuses any other text before the nonce is read or stored: %j', payload => {
+        const handler = new GatewaysGetHandler()
+
+        expect(() => handler.handle({}, {data: {signature: 'signature', data: {payload}}})).toThrow()
+        expect(sharedMock.verifySignature).not.toHaveBeenCalled()
+        expect(nonceManager.getNonce).not.toHaveBeenCalled()
+        expect(nonceManager.setNonce).not.toHaveBeenCalled()
+    })
+
+    test('refuses gateways? without a nonce', () => {
+        const handler = new GatewaysGetHandler()
+
+        expect(() => handler.handle({}, {data: {signature: 'signature', data: {payload: 'gateways?a=1'}}})).toThrow()
+        expect(nonceManager.setNonce).not.toHaveBeenCalled()
     })
 
     test('reports the configured list, never the routing subset that passed validation', () => {
@@ -286,11 +363,45 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
         const result = handler.handle({}, {
             data: {
                 signature: 'signature',
-                data: {payload: 'https://gateway.example.com?nonce=1'}
+                data: {payload: 'gateways?nonce=1'}
             }
         })
 
-        expect(result).toEqual({urls: ['ftp://plain.example.com'], challenge: 'challenge', unusable: true})
+        expect(result).toEqual({urls: ['ftp://plain.example.com'], challenge: 'challenge', signedOnly: false, unusable: true})
+    })
+
+    test('the reply carries the stored signedOnly flag, a boolean', () => {
+        const handler = new GatewaysGetHandler()
+        settingsManager.gateways = {urls: ['https://gw.example.com'], configuredUrls: ['https://gw.example.com'], challenge: 'challenge', signedOnly: true}
+        const reply = handler.handle({}, {data: {signature: 'signature', data: {payload: 'gateways?nonce=1'}}})
+        expect(reply).toStrictEqual({urls: ['https://gw.example.com'], challenge: 'challenge', signedOnly: true})
+    })
+
+    test('the reply carries the list and the challenge, never a key', () => {
+        const handler = new GatewaysGetHandler()
+        const reply = () => handler.handle({}, {
+            data: {
+                signature: 'signature',
+                data: {payload: 'gateways?nonce=1'}
+            }
+        })
+        //both keys sit next to the list in the settings
+        const keys = {gatewayValidationKey: 'key-one-value', gatewaySigningKey: 'key-two-value'}
+        const replies = []
+
+        settingsManager.gateways = {urls: ['https://gw.example.com'], configuredUrls: ['https://gw.example.com'], challenge: 'challenge', ...keys}
+        replies.push(reply())
+        expect(replies[0]).toStrictEqual({urls: ['https://gw.example.com'], challenge: 'challenge', signedOnly: false})
+
+        settingsManager.gateways = {urls: [], configuredUrls: ['ftp://gw.example.com'], challenge: 'challenge', ...keys}
+        replies.push(reply())
+        expect(replies[1]).toStrictEqual({urls: ['ftp://gw.example.com'], challenge: 'challenge', signedOnly: false, unusable: true})
+
+        settingsManager.gateways = {urls: null, configuredUrls: [], challenge: 'challenge', ...keys}
+        replies.push(reply())
+        expect(replies[2]).toStrictEqual({urls: [], challenge: 'challenge', signedOnly: false})
+
+        expect(JSON.stringify(replies)).not.toMatch(/key-one-value|key-two-value/)
     })
 
     test('accepts valid gateway post and applies new gateway values', () => {
@@ -299,8 +410,30 @@ describe('GatewaysGetHandler and GatewaysPostHandler', () => {
 
         handler.handle({}, {data: {signature: 'signature', data: payload}})
 
-        expect(settingsManager.setGateways).toHaveBeenCalledWith({urls: payload.urls, challenge: payload.challenge})
+        expect(settingsManager.setGateways).toHaveBeenCalledWith({urls: payload.urls, challenge: payload.challenge, signedOnly: undefined})
         expect(nonceManager.setNonce).toHaveBeenCalledWith('gateways', 1)
+    })
+
+    test('a post with a signedOnly that is not a boolean reaches setGateways unchanged, and its refusal throws out of the handler', () => {
+        const handler = new GatewaysPostHandler()
+        const payload = {nonce: 1, urls: ['https://new.example.com'], challenge: 'new-challenge', signedOnly: 'yes'}
+        settingsManager.setGateways.mockImplementation(() => {
+            throw new Error('Gateway signedOnly must be a boolean')
+        })
+
+        expect(() => handler.handle({}, {data: {signature: 'signature', data: payload}})).toThrow('Gateway signedOnly must be a boolean')
+
+        expect(settingsManager.setGateways).toHaveBeenCalledTimes(1)
+        expect(settingsManager.setGateways.mock.calls[0][0].signedOnly).toBe('yes')
+    })
+
+    test('passes the signedOnly flag of the post to setGateways', () => {
+        const handler = new GatewaysPostHandler()
+        const payload = {nonce: 1, urls: ['https://new.example.com'], challenge: 'new-challenge', signedOnly: true}
+
+        handler.handle({}, {data: {signature: 'signature', data: payload}})
+
+        expect(settingsManager.setGateways).toHaveBeenCalledWith({urls: payload.urls, challenge: payload.challenge, signedOnly: true})
     })
 })
 

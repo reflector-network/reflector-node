@@ -74,9 +74,9 @@ function envelope(raw, signatures, timestamp = 1_700_000_100_000) {
  * @param {object} [options] - settings manager state
  * @returns {object} the mocked settings manager installed on the container
  */
-function installSettings({currentConfig = null, pendingConfig = null, self = kpA, clusterConfigHash} = {}) {
+function installSettings({currentConfig = null, pendingConfig = null, self = kpA, appConfig = {}} = {}) {
     const settingsManager = {
-        appConfig: {publicKey: self.publicKey(), clusterConfigHash},
+        appConfig: {...appConfig, publicKey: self.publicKey()},
         config: currentConfig,
         pendingConfig,
         //the real SettingsManager.setConfig assigns this.config, and the bootstrap proof depends on it: one CONFIG
@@ -95,6 +95,9 @@ function installSettings({currentConfig = null, pendingConfig = null, self = kpA
 
 const switchTime = 1_700_000_100_000 //the timestamp envelope() schedules at
 const staleClearDelay = 60 * 60 * 1000
+const missingApprovalMsg = 'Refusing the current config: the operator of this node has not approved it. Approve it in the admin dashboard'
+//how the log lines start when the scheduled update arrives without this node's approval
+const withdrawnPrefix = 'The scheduled update arrived without the approval of the operator of this node'
 
 let nowSpy = null
 
@@ -145,7 +148,7 @@ describe('ConfigHandler', () => {
         expect(settings.setConfig.mock.calls[0][0].getHash()).toBe(new Config(raw).getHash())
     })
 
-    test('bootstrap: refuses a config signed only by keys this node has never seen [NODE-F-01]', async () => {
+    test('bootstrap: refuses a config signed only by keys this node has never seen', async () => {
         //a fresh node has no current node set, so a majority of the set the envelope itself declares proves nothing.
         //One frame carries both halves: a bootstrap without the guard would install the foreign cluster and verify the
         //pending envelope - which cuts the node set from three to one - against the set it has just installed
@@ -164,18 +167,15 @@ describe('ConfigHandler', () => {
         expect(settings.config).toBeNull()
     })
 
-    test('bootstrap: adopts that same config once its hash is the operator-pinned clusterConfigHash [NODE-F-01]', async () => {
-        const pinnedRaw = rawConfig(outsiderKps)
-        const settings = installSettings({self: victim, clusterConfigHash: new Config(pinnedRaw).getHash()})
-        await handler.handle({}, {
-            data: {currentConfig: envelope(pinnedRaw, [sign(pinnedRaw, outsiderKps[0]), sign(pinnedRaw, outsiderKps[1])])}
-        })
-
-        expect(settings.setConfig).toHaveBeenCalledTimes(1)
-        expect(settings.setConfig.mock.calls[0][0].getHash()).toBe(new Config(pinnedRaw).getHash())
+    test('bootstrap: a leftover clusterConfigHash authorises nothing', async () => {
+        const raw = rawConfig()
+        const settings = installSettings({self: kpC, appConfig: {clusterConfigHash: new Config(raw).getHash()}})
+        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)])}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(settings.config).toBeNull()
     })
 
-    test('bootstrap: adopts a config that carries this node own accepting signature [NODE-F-01]', async () => {
+    test('bootstrap: adopts a config that carries this node own accepting signature', async () => {
         const raw = rawConfig()
         const settings = installSettings({self: kpC})
         await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpC)])}})
@@ -183,33 +183,112 @@ describe('ConfigHandler', () => {
         expect(settings.setConfig).toHaveBeenCalledTimes(1)
     })
 
-    test('bootstrap: refuses the cluster config when this node neither signed it nor pinned its hash [NODE-F-01]', async () => {
+    test('bootstrap: refuses a config a majority of its own node set signed when this node did not', async () => {
+        const logger = require('../../../src/logger')
         const raw = rawConfig()
         const settings = installSettings({self: kpC})
         await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)])}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledWith({msg: missingApprovalMsg, receivedHash: new Config(raw).getHash(), heldHash: null})
+    })
 
+    test('bootstrap: refuses a config that carries this node own approval and no majority of its node set', async () => {
+        const raw = rawConfig()
+        const settings = installSettings({self: kpC})
+        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpC)])}})
         expect(settings.setConfig).not.toHaveBeenCalled()
     })
 
-    test('bootstrap: refuses a config whose hash is not the pinned one [NODE-F-01]', async () => {
+    test('a node with no config refuses a first config that does not list it, although its own key and a majority of that config\'s node set approved', async () => {
+        const logger = require('../../../src/logger')
+        //the one config an operator approves that does not list their node is the config that removed it
+        const self = Keypair.random()
         const raw = rawConfig()
-        const settings = installSettings({self: kpC, clusterConfigHash: new Config(rawConfig(nodeKps, {decimals: 15})).getHash()})
-        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)])}})
-
+        const receivedHash = new Config(raw).getHash()
+        const settings = installSettings({self})
+        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB), sign(raw, self)])}})
         expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(settings.raiseConfigFloor).not.toHaveBeenCalled()
+        expect(settings.raisePendingConfigFloor).not.toHaveBeenCalled()
+        expect(settings.config).toBeNull()
+        //its operator did approve: the warning names the missing listing, not a missing approval
+        expect(logger.warn).toHaveBeenCalledWith({msg: 'Refusing the current config: it does not list this node', receivedHash})
+        expect(logger.warn).not.toHaveBeenCalledWith(expect.objectContaining({msg: missingApprovalMsg}))
+        expect(logger.debug).toHaveBeenCalledWith({
+            msg: 'The config does not list this node: a node with no config does not take it, although its operator approved it',
+            hash: receivedHash
+        })
     })
 
-    test('adopts a config a majority accepted even when this node rejected it and the vote was stripped', async () => {
-        const raw = rawConfig()
-        const settings = installSettings({currentConfig: new Config(rawConfig(nodeKps, {minDate: 1_600_000_000_000})), self: kpC})
-        //the orchestrator strips rejected signatures, so kpC's vote is simply absent
-        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)])}})
-
+    test('a node that holds a config takes the config that removes it when its operator and a majority of the held set approved', async () => {
+        //the rule that a first config must list the node is for a node with no config only: a node that holds one and
+        //whose operator approved its own removal takes the config like any other. A majority of the held set remains
+        const removedRaw = rawConfig([kpA, kpB])
+        const receivedHash = new Config(removedRaw).getHash()
+        const settings = installSettings({currentConfig: new Config(rawConfig()), self: kpC})
+        const approved = [sign(removedRaw, kpA), sign(removedRaw, kpB), sign(removedRaw, kpC)]
+        await handler.handle({}, {data: {currentConfig: envelope(removedRaw, approved)}})
         expect(settings.setConfig).toHaveBeenCalledTimes(1)
-        expect(settings.setConfig.mock.calls[0][1]).toBeNull() //no own signature, so the stored nonce is untouched
+        expect(settings.setConfig.mock.calls[0][0].getHash()).toBe(receivedHash)
+        expect(settings.raiseConfigFloor).toHaveBeenCalledTimes(1)
+        expect(settings.raisePendingConfigFloor).toHaveBeenCalledTimes(1)
+        expect(settings.config.getHash()).toBe(receivedHash)
     })
 
-    test('refuses a config without a majority of the current node set', async () => {
+    test('refuses a config a majority approved when this node approval is not on it, and takes it once it is', async () => {
+        const logger = require('../../../src/logger')
+        const raw = rawConfig()
+        const receivedHash = new Config(raw).getHash()
+        const held = new Config(rawConfig(nodeKps, {minDate: 1_600_000_000_000}))
+        const settings = installSettings({currentConfig: held, pendingConfig: scheduledUpdate(), self: kpC})
+        //the orchestrator strips rejected signatures, so a vote kpC cast against it is simply absent
+        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)])}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(settings.raiseConfigFloor).not.toHaveBeenCalled()
+        expect(settings.raisePendingConfigFloor).not.toHaveBeenCalled()
+        expect(settings.clearPendingConfig).not.toHaveBeenCalled() //the rest of the message is ignored
+        expect(settings.config).toBe(held)
+        expect(logger.warn).toHaveBeenCalledWith({msg: missingApprovalMsg, receivedHash, heldHash: held.getHash()})
+
+        const approved = [sign(raw, kpA), sign(raw, kpB), sign(raw, kpC, {nonce: 1_700_000_090_000})]
+        await handler.handle({}, {data: {currentConfig: envelope(raw, approved)}})
+        expect(settings.setConfig).toHaveBeenCalledTimes(1)
+        expect(settings.setConfig.mock.calls[0][0].getHash()).toBe(receivedHash)
+        expect(settings.setConfig.mock.calls[0][1]).toBe(1_700_000_050_000) //the lowest counted nonce, not the later own approval
+    })
+
+    test('nothing is scheduled on top of a current config this node refused', async () => {
+        const raw = rawConfig()
+        const pendingRaw = rawConfig(nodeKps, {decimals: 15})
+        const settings = installSettings({currentConfig: new Config(rawConfig(nodeKps, {minDate: 1_600_000_000_000})), self: kpC})
+        await handler.handle({}, {
+            data: {
+                currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)]),
+                pendingConfig: envelope(pendingRaw, [sign(pendingRaw, kpA), sign(pendingRaw, kpB), sign(pendingRaw, kpC)])
+            }
+        })
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(settings.setPendingConfig).not.toHaveBeenCalled()
+    })
+
+    test('an update is scheduled only with this node own approval', async () => {
+        const raw = rawConfig()
+        const pendingRaw = rawConfig(nodeKps, {decimals: 15})
+        const settings = installSettings({currentConfig: new Config(raw), self: kpC})
+        const echo = envelope(raw, [sign(raw, kpA), sign(raw, kpB)])
+        const others = [sign(pendingRaw, kpA), sign(pendingRaw, kpB)]
+        //no entry of this node, its rejection, and an entry under its key that does not verify: none is an approval
+        const forged = {pubkey: kpC.publicKey(), nonce: 1_700_000_050_000, signature: 'ab'.repeat(64)}
+        for (const own of [[], [sign(pendingRaw, kpC, {rejected: true})], [forged]]) {
+            await handler.handle({}, {data: {currentConfig: echo, pendingConfig: envelope(pendingRaw, [...others, ...own])}})
+            expect(settings.setPendingConfig).not.toHaveBeenCalled()
+        }
+        await handler.handle({}, {data: {currentConfig: echo, pendingConfig: envelope(pendingRaw, [...others, sign(pendingRaw, kpC)])}})
+        expect(settings.setPendingConfig).toHaveBeenCalledTimes(1)
+        expect(settings.setPendingConfig.mock.calls[0][1]).toBe(1_700_000_050_000)
+    })
+
+    test('refuses a config that carries this node own approval and no majority of the current node set', async () => {
         const raw = rawConfig()
         const settings = installSettings({currentConfig: new Config(rawConfig(nodeKps, {minDate: 1_600_000_000_000}))})
         await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA)])}})
@@ -300,6 +379,7 @@ describe('ConfigHandler', () => {
     })
 
     test('clears the pending config when a verified message omits it', async () => {
+        const logger = require('../../../src/logger')
         const raw = rawConfig()
         const settings = installSettings({
             currentConfig: new Config(raw),
@@ -308,6 +388,64 @@ describe('ConfigHandler', () => {
         await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)])}})
 
         expect(settings.clearPendingConfig).toHaveBeenCalledTimes(1)
+        expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({msg: 'Orchestrator reports no pending config, clearing the scheduled update'}))
+        for (const level of [logger.info, logger.warn])
+            expect(level).not.toHaveBeenCalledWith(expect.objectContaining({msg: expect.stringContaining(withdrawnPrefix)}))
+    })
+
+    test('drops the scheduled update when it arrives without this node approval and the echo verifies', async () => {
+        const logger = require('../../../src/logger')
+        const raw = rawConfig()
+        const updateRaw = rawConfig(nodeKps, {decimals: 17}) //the config of scheduledUpdate()
+        const settings = installSettings({currentConfig: new Config(raw), pendingConfig: scheduledUpdate()})
+        //kpA withdrew its approval; kpB and kpC keep the update pending
+        await handler.handle({}, {
+            data: {
+                currentConfig: envelope(raw, [sign(raw, kpB), sign(raw, kpC)]), //the echo needs no approval of this node
+                pendingConfig: envelope(updateRaw, [sign(updateRaw, kpB), sign(updateRaw, kpC)])
+            }
+        })
+        expect(settings.clearPendingConfig).toHaveBeenCalledTimes(1)
+        expect(settings.setPendingConfig).not.toHaveBeenCalled()
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({msg: expect.stringContaining(withdrawnPrefix)}))
+    })
+
+    test('keeps the scheduled update when it arrives without this node approval and the echo does not verify', async () => {
+        setNow(switchTime + staleClearDelay)
+        const raw = rawConfig()
+        const updateRaw = rawConfig(nodeKps, {decimals: 17})
+        const settings = installSettings({currentConfig: new Config(raw), pendingConfig: scheduledUpdate()})
+        const message = {
+            data: {
+                currentConfig: envelope(raw, [sign(raw, kpB)]),
+                pendingConfig: envelope(updateRaw, [sign(updateRaw, kpB), sign(updateRaw, kpC)])
+            }
+        }
+        await handler.handle({}, message)
+        expect(settings.clearPendingConfig).not.toHaveBeenCalled()
+        //an hour past its switch time it is dropped, as an update the orchestrator omits is
+        setNow(switchTime + staleClearDelay + 1)
+        await handler.handle({}, message)
+        expect(settings.clearPendingConfig).toHaveBeenCalledTimes(1)
+        expect(settings.setPendingConfig).not.toHaveBeenCalled()
+    })
+
+    test.each([
+        ['keeps the scheduled update when it arrives with this node approval in a form that does not verify', 17, [kpA]],
+        ['another update that arrives without this node approval leaves the scheduled one alone', 18, [kpB, kpC]]
+    ])('%s', async (_, decimals, signers) => {
+        const raw = rawConfig()
+        const pendingRaw = rawConfig(nodeKps, {decimals})
+        const settings = installSettings({currentConfig: new Config(raw), pendingConfig: scheduledUpdate()})
+        await handler.handle({}, {
+            data: {
+                currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB)]),
+                pendingConfig: envelope(pendingRaw, signers.map(kp => sign(pendingRaw, kp)))
+            }
+        })
+        expect(settings.clearPendingConfig).not.toHaveBeenCalled()
+        expect(settings.setPendingConfig).not.toHaveBeenCalled()
     })
 
     test('an unverified message never clears the scheduled update', async () => {
@@ -323,7 +461,7 @@ describe('ConfigHandler', () => {
         expect(settings.clearPendingConfig).not.toHaveBeenCalled()
     })
 
-    test('refuses a superseded config every counted signer signed before the stored nonce [NODE-F-02]', async () => {
+    test('refuses a superseded config every counted signer signed before the stored nonce', async () => {
         //this node runs V2 and never signed V1, so its own-signature nonce guard does not apply
         const v1 = rawConfig(nodeKps, {decimals: 14})
         const v2 = rawConfig(nodeKps, {decimals: 15})
@@ -341,7 +479,22 @@ describe('ConfigHandler', () => {
         expect(settings.setConfig).not.toHaveBeenCalled()
     })
 
-    test('adopts a newer config whose counted signatures are not older than the stored nonce [NODE-F-02]', async () => {
+    test('refuses a replayed config that carries this node own approval', async () => {
+        const logger = require('../../../src/logger')
+        const v1 = rawConfig(nodeKps, {decimals: 14})
+        const settings = installSettings({currentConfig: new Config(rawConfig(nodeKps, {decimals: 15})), self: kpC})
+        nonceManager.getNonce.mockReturnValue(1_799_999_999_999)
+        const replayed = [kpA, kpB, kpC].map(kp => sign(v1, kp, {nonce: 1_600_000_050_000}))
+        await handler.handle({}, {data: {currentConfig: envelope(v1, replayed)}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+            msg: 'Config envelope is superseded: every counted signature predates the stored nonce',
+            highestNonce: 1_600_000_050_000,
+            currentNonce: 1_799_999_999_999
+        }))
+    })
+
+    test('adopts a newer config whose counted signatures are not older than the stored nonce', async () => {
         const v2 = rawConfig(nodeKps, {decimals: 15})
         const v3 = rawConfig(nodeKps, {decimals: 16})
         const settings = installSettings({currentConfig: new Config(v2), self: kpC})
@@ -350,7 +503,8 @@ describe('ConfigHandler', () => {
             data: {
                 currentConfig: envelope(v3, [
                     sign(v3, kpA, {nonce: 1_800_000_050_000}),
-                    sign(v3, kpB, {nonce: 1_800_000_050_000})
+                    sign(v3, kpB, {nonce: 1_800_000_050_000}),
+                    sign(v3, kpC, {nonce: 1_800_000_050_000})
                 ])
             }
         })
@@ -358,15 +512,18 @@ describe('ConfigHandler', () => {
         expect(settings.setConfig).toHaveBeenCalledTimes(1)
     })
 
-    test('a rejection vote neither vetoes adoption nor counts toward the majority', async () => {
+    test('a rejection by another node neither vetoes adoption nor counts toward the majority', async () => {
+        const raw = rawConfig()
+        const settings = installSettings({currentConfig: new Config(rawConfig(nodeKps, {decimals: 15}))})
+        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB), sign(raw, kpC, {rejected: true})])}})
+        expect(settings.setConfig).toHaveBeenCalledTimes(1)
+    })
+
+    test('this node own rejection is not its approval: the config is refused although a majority approved it', async () => {
         const raw = rawConfig()
         const settings = installSettings({currentConfig: new Config(rawConfig(nodeKps, {decimals: 15})), self: kpC})
-        await handler.handle({}, {
-            data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB), sign(raw, kpC, {rejected: true})])}
-        })
-
-        expect(settings.setConfig).toHaveBeenCalledTimes(1)
-        expect(settings.setConfig.mock.calls[0][1]).toBeNull() //a rejection is not this node's accepting signature
+        await handler.handle({}, {data: {currentConfig: envelope(raw, [sign(raw, kpA), sign(raw, kpB), sign(raw, kpC, {rejected: true})])}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
     })
 
     test('rejections never make up the majority', async () => {
@@ -552,7 +709,7 @@ describe('ConfigHandler after a node-set change', () => {
 
     test('the next proposal is still verified against the current node set on its own', async () => {
         const {appliedRaw, appliedSigs, nextRaw, nextSigs} = scenario('grow')
-        const settings = installTrackingSettings({currentConfig: new Config(appliedRaw), self: kps[3]})
+        const settings = installTrackingSettings({currentConfig: new Config(appliedRaw), self: kps[0]})
         await handler.handle({}, {
             data: {currentConfig: envelope(appliedRaw, appliedSigs), pendingConfig: envelope(nextRaw, nextSigs.slice(0, 3))}
         })
@@ -669,59 +826,39 @@ describe('ConfigHandler after a node-set change', () => {
         expect(settings.pendingConfig).toBeNull()
     })
 
-    test('a joining node whose clusterConfigHash is the grown config adopts it and schedules the next proposal', async () => {
+    test('a joining node adopts the grown config once its own approval and a majority of that config node set are on it', async () => {
         const {appliedRaw, appliedSigs, nextRaw, nextSigs} = scenario('grow')
-        const settings = installTrackingSettings({self: changes.grow.joiner, clusterConfigHash: new Config(appliedRaw).getHash()})
-        await handler.handle({}, {
-            data: {currentConfig: envelope(appliedRaw, appliedSigs), pendingConfig: envelope(nextRaw, nextSigs)}
-        })
-
+        const {joiner} = changes.grow
+        const settings = installTrackingSettings({self: joiner})
+        const own = sign(appliedRaw, joiner, {nonce: appliedNonce + 1})
+        //its own approval and two of the six: no majority of the config's node set
+        await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, [...appliedSigs.slice(0, 2), own])}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        //the three votes the change was applied with and its own: four of the six
+        const echo = envelope(appliedRaw, [...appliedSigs, own])
+        await handler.handle({}, {data: {currentConfig: echo, pendingConfig: envelope(nextRaw, nextSigs)}})
         expect(settings.setConfig).toHaveBeenCalledTimes(1)
         expect(settings.setConfig.mock.calls[0][0].getHash()).toBe(new Config(appliedRaw).getHash())
-        expect(settings.setConfig.mock.calls[0][1]).toBeNull() //the joiner never signed the config that admits it
+        expect(settings.setConfig.mock.calls[0][1]).toBe(appliedNonce)
+        expect(settings.setPendingConfig).not.toHaveBeenCalled() //the next proposal does not carry its approval
+
+        const approvedNext = envelope(nextRaw, [...nextSigs, sign(nextRaw, joiner, {nonce: nextNonce})])
+        await handler.handle({}, {data: {currentConfig: echo, pendingConfig: approvedNext}})
         expect(settings.setPendingConfig).toHaveBeenCalledTimes(1)
         expect(settings.setPendingConfig.mock.calls[0][0].config.getHash()).toBe(new Config(nextRaw).getHash())
     })
 
-    test.each([
-        ['a wrong', () => new Config(rawConfig(kps.slice(0, 6), {decimals: 13})).getHash()],
-        ['no', () => undefined]
-    ])('a joining node with %s clusterConfigHash and no signature of its own refuses the grown config', async (_, anchor) => {
-        const {appliedRaw, appliedSigs, nextRaw, nextSigs} = scenario('grow')
-        const settings = installTrackingSettings({self: changes.grow.joiner, clusterConfigHash: anchor()})
-        await handler.handle({}, {
-            data: {currentConfig: envelope(appliedRaw, appliedSigs), pendingConfig: envelope(nextRaw, nextSigs)}
-        })
-
-        expect(settings.setConfig).not.toHaveBeenCalled()
-        expect(settings.setPendingConfig).not.toHaveBeenCalled()
-        expect(settings.config).toBeNull()
-        expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
-            receivedHash: new Config(appliedRaw).getHash(),
-            configuredHash: anchor() || null
-        }))
-    })
-
-    test('the clusterConfigHash anchor authorises the first adoption only, never a later one', async () => {
-        //the operator left the anchor pinned to the config the node joined with; the cluster has moved on since
-        const {appliedRaw, appliedSigs, nextRaw} = scenario('grow')
-        const settings = installTrackingSettings({
-            currentConfig: new Config(nextRaw),
-            self: changes.grow.joiner,
-            clusterConfigHash: new Config(appliedRaw).getHash()
-        })
-        await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, appliedSigs)}})
-
-        expect(settings.setConfig).not.toHaveBeenCalled()
-    })
-
-    test('a joining node with the matching clusterConfigHash still refuses a config older than its stored nonce', async () => {
+    test('a joining node whose approval is on the envelope still refuses a config older than its stored nonce', async () => {
         const {appliedRaw, appliedSigs} = scenario('grow')
-        const settings = installTrackingSettings({self: changes.grow.joiner, clusterConfigHash: new Config(appliedRaw).getHash()})
+        const {joiner} = changes.grow
+        const settings = installTrackingSettings({self: joiner})
         nonceManager.getNonce.mockImplementation(type => (type === nonceManager.nonceTypes.CONFIG ? appliedNonce + 1 : 0))
-        await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, appliedSigs)}})
-
+        const signatures = [...appliedSigs, sign(appliedRaw, joiner, {nonce: appliedNonce})] //4 of 6, its own among them
+        await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, signatures)}})
         expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+            msg: 'Config envelope is superseded: every counted signature predates the stored nonce'
+        }))
     })
 
     describe('nonce floors, with the nonces persisted', () => {
@@ -769,40 +906,23 @@ describe('ConfigHandler after a node-set change', () => {
             return {settings, nonces}
         }
 
-        test('a verified pending envelope does not lend its forged own-key nonce, and the next proposal still schedules', async () => {
+        test('a forged own-key entry is no approval and stores no nonce; the update schedules once the approval is real', async () => {
             const {appliedRaw, appliedSigs, nextRaw, nextSigs} = scenario('grow')
             const self = kps[4] //did not sign the next proposal
             const {settings, nonces} = installWithNonces({currentConfig: new Config(appliedRaw), self})
-            await handler.handle({}, {
-                data: {
-                    currentConfig: envelope(appliedRaw, appliedSigs),
-                    pendingConfig: envelope(nextRaw, [...nextSigs, forgedEntry(self)])
-                }
-            })
-
-            expect(settings.setPendingConfig).toHaveBeenCalledTimes(1)
-            expect(settings.setPendingConfig.mock.calls[0][1]).toBeNull()
+            const echo = envelope(appliedRaw, appliedSigs)
+            await handler.handle({}, {data: {currentConfig: echo, pendingConfig: envelope(nextRaw, [...nextSigs, forgedEntry(self)])}})
+            expect(settings.setPendingConfig).not.toHaveBeenCalled()
             expect(nonces[nonceManager.nonceTypes.PENDING_CONFIG]).toBeUndefined()
 
-            //the update lands, the runner copies the PENDING_CONFIG nonce into CONFIG and clears it, and the cluster
-            //votes on the proposal after it
-            nonces[nonceManager.nonceTypes.CONFIG] = nonces[nonceManager.nonceTypes.PENDING_CONFIG]
-            settings.config = new Config(nextRaw)
-            settings.pendingConfig = null
-            const laterRaw = rawConfig(changes.grow.newSet, {decimals: 17})
-            const laterNonce = nextNonce + 100_000
-            await handler.handle({}, {
-                data: {
-                    currentConfig: envelope(nextRaw, nextSigs),
-                    pendingConfig: envelope(laterRaw, changes.grow.newSet.slice(0, 4).map(kp => sign(laterRaw, kp, {nonce: laterNonce})))
-                }
-            })
-
-            expect(settings.setPendingConfig).toHaveBeenCalledTimes(2)
-            expect(settings.pendingConfig.config.getHash()).toBe(new Config(laterRaw).getHash())
+            const approvedNext = envelope(nextRaw, [...nextSigs, sign(nextRaw, self, {nonce: nextNonce + 1})])
+            await handler.handle({}, {data: {currentConfig: echo, pendingConfig: approvedNext}})
+            expect(settings.setPendingConfig).toHaveBeenCalledTimes(1)
+            expect(settings.pendingConfig.config.getHash()).toBe(new Config(nextRaw).getHash())
+            expect(nonces[nonceManager.nonceTypes.PENDING_CONFIG]).toBe(nextNonce + 1)
         })
 
-        test('a proposal signed before the change this node adopted is refused although this node never voted on the change', async () => {
+        test('a proposal signed before the change this node adopted is refused, although it carries this node approval', async () => {
             //P1 was signed by 4 of the old 5, this node among them, and never landed; the grow was then applied by 3 of
             //the old 5 without this node. Its floor is still its own P1 vote
             const oldSet = kps.slice(0, 5)
@@ -814,47 +934,32 @@ describe('ConfigHandler after a node-set change', () => {
             const {settings, nonces} = installWithNonces({currentConfig: new Config(rawConfig(oldSet)), self})
             nonces[nonceManager.nonceTypes.PENDING_CONFIG] = p1Nonce
 
-            //offline across the grow: the echo is adopted directly
+            //offline across the grow: the echo the change was applied with does not carry this node approval
             await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, appliedSigs)}})
+            expect(settings.config.getHash()).toBe(new Config(rawConfig(oldSet)).getHash())
+            expect(nonces[nonceManager.nonceTypes.PENDING_CONFIG]).toBe(p1Nonce)
+
+            //its operator approves the grow, and the echo is adopted directly
+            const approved = [...appliedSigs, sign(appliedRaw, self, {nonce: appliedNonce + 1_000})]
+            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, approved)}})
             expect(settings.config.getHash()).toBe(new Config(appliedRaw).getHash())
             expect(nonces[nonceManager.nonceTypes.PENDING_CONFIG]).toBe(appliedNonce)
 
             //P1 counts 4 of the new 6, a majority, but every one of its votes predates the grow
-            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, appliedSigs), pendingConfig: envelope(p1Raw, p1Sigs)}})
+            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, approved), pendingConfig: envelope(p1Raw, p1Sigs)}})
             expect(settings.setPendingConfig).not.toHaveBeenCalled()
 
             //the proposal the cluster votes on after the grow still schedules
-            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, appliedSigs), pendingConfig: envelope(nextRaw, nextSigs)}})
+            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, approved), pendingConfig: envelope(nextRaw, nextSigs)}})
             expect(settings.setPendingConfig).toHaveBeenCalledTimes(1)
             expect(settings.pendingConfig.config.getHash()).toBe(new Config(nextRaw).getHash())
         })
 
-        test('an anchored joiner does not store a forged own-key nonce, and a verified echo can still clear its update', async () => {
-            const {appliedRaw, appliedSigs, nextRaw, nextSigs} = scenario('grow')
-            const {joiner} = changes.grow
-            const {settings, nonces} = installWithNonces({self: joiner, clusterConfigHash: new Config(appliedRaw).getHash()})
-            //the anchored envelope needs no valid signature at all, so a forged own entry is all it carries
-            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, [forgedEntry(joiner)])}})
-
-            expect(settings.setConfig).toHaveBeenCalledTimes(1)
-            expect(settings.setConfig.mock.calls[0][1]).toBeNull()
-            expect(nonces[nonceManager.nonceTypes.CONFIG]).toBeUndefined()
-
-            //an update is scheduled, then the orchestrator drops it with a CONFIG message whose echo verifies
-            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, appliedSigs), pendingConfig: envelope(nextRaw, nextSigs)}})
-            expect(settings.pendingConfig.config.getHash()).toBe(new Config(nextRaw).getHash())
-            const toppedUp = [...appliedSigs, sign(appliedRaw, kps[3], {nonce: appliedNonce})] //4 of 6 now
-            await handler.handle({}, {data: {currentConfig: envelope(appliedRaw, toppedUp)}})
-
-            expect(settings.clearPendingConfig).toHaveBeenCalledTimes(1)
-            expect(settings.pendingConfig).toBeNull()
-        })
-
-        test('a config signed before the one this node adopted is refused, although this node voted on neither', async () => {
+        test('a config signed before the one this node adopted is refused, although this node approved both', async () => {
             const newSet = changes.grow.newSet
             const olderRaw = rawConfig(newSet, {decimals: 20})
             const newerRaw = rawConfig(newSet, {decimals: 21})
-            const voters = newSet.slice(0, 4) //a majority of the six
+            const voters = [...newSet.slice(0, 3), kps[5]] //a majority of the six, this node among them
             const {settings, nonces} = installWithNonces({currentConfig: new Config(olderRaw), self: kps[5]})
             const newerSignatures = voters.map(kp => sign(newerRaw, kp, {nonce: nextNonce}))
 
@@ -868,7 +973,11 @@ describe('ConfigHandler after a node-set change', () => {
 
             expect(settings.setConfig).toHaveBeenCalledTimes(1)
             expect(settings.config.getHash()).toBe(new Config(newerRaw).getHash())
-            expect(nonces[nonceManager.nonceTypes.CONFIG]).toBeUndefined() //this node's own votes: none
+            expect(logger.error).toHaveBeenCalledWith(expect.objectContaining({
+                msg: 'Config envelope is superseded: every counted signature predates the stored nonce',
+                highestNonce: appliedNonce,
+                currentNonce: nextNonce
+            }))
         })
 
         test('the echo of the adopted config still verifies against the raised floor', async () => {
@@ -877,7 +986,7 @@ describe('ConfigHandler after a node-set change', () => {
             const newerRaw = rawConfig(newSet, {decimals: 23})
             const signatures = newSet.slice(0, 4).map((kp, i) => sign(newerRaw, kp, {nonce: nextNonce + i}))
             const scheduledRaw = rawConfig(newSet, {decimals: 24})
-            const {settings} = installWithNonces({currentConfig: new Config(olderRaw), self: kps[5]})
+            const {settings} = installWithNonces({currentConfig: new Config(olderRaw), self: kps[3]})
             await handler.handle({}, {data: {currentConfig: envelope(newerRaw, signatures)}})
             const scheduledSignatures = newSet.slice(0, 4).map(kp => sign(scheduledRaw, kp, {nonce: nextNonce + 10}))
             settings.pendingConfig = new ConfigEnvelope(envelope(scheduledRaw, scheduledSignatures))
@@ -895,7 +1004,7 @@ describe('ConfigHandler after a node-set change', () => {
             //5 of the old 7; the node the change removes signed last
             const shrinkSignatures = newSet.slice(0, 4).map((kp, i) => sign(shrinkRaw, kp, {nonce: nextNonce + i}))
             shrinkSignatures.push(sign(shrinkRaw, kps[6], {nonce: nextNonce + 50}))
-            const {settings, nonces} = installWithNonces({currentConfig: new Config(rawConfig(oldSet, {decimals: 25})), self: kps[5]})
+            const {settings, nonces} = installWithNonces({currentConfig: new Config(rawConfig(oldSet, {decimals: 25})), self: kps[3]})
             await handler.handle({}, {data: {currentConfig: envelope(shrinkRaw, shrinkSignatures)}})
             expect(settings.setConfig).toHaveBeenCalledTimes(1)
             expect(nonces[nonceManager.nonceTypes.CONFIG_FLOOR]).toBe(nextNonce)
@@ -915,7 +1024,7 @@ describe('ConfigHandler after a node-set change', () => {
             const newerRaw = rawConfig(newSet, {decimals: 29})
             const newerSignatures = newSet.slice(0, 4).map(kp => sign(newerRaw, kp, {nonce: nextNonce}))
             newerSignatures.push(sign(newerRaw, outsider, {nonce: appliedNonce - 1})) //does not count, and is the lowest
-            const {settings, nonces} = installWithNonces({currentConfig: new Config(olderRaw), self: kps[5]})
+            const {settings, nonces} = installWithNonces({currentConfig: new Config(olderRaw), self: kps[3]})
 
             await handler.handle({}, {data: {currentConfig: envelope(newerRaw, newerSignatures)}})
 
@@ -924,25 +1033,23 @@ describe('ConfigHandler after a node-set change', () => {
         })
 
         test('a newer config this node signed with a clock behind the raised floor is still adopted', async () => {
-            //this node adopted C1 from the echo without voting, so its CONFIG floor is C1's lowest counted nonce, and its
-            //own CONFIG nonce is still 0. The operator then signs C2 on a browser clock that lags the peers who signed C1:
-            //the own-signature guard compares with this node's own votes, never with the floor, or the node would refuse
-            //every config its operator signs until the clock catches up
+            //this node came up holding C1, which its operator never approved, as one that took it on a majority alone
+            //under an earlier release: its CONFIG floor is C1's lowest counted nonce, and its own CONFIG nonce is still 0.
+            //The operator then signs C2 on a browser clock that lags the peers who signed C1: the own-signature guard
+            //compares with this node's own votes, never with the floor, or the node would refuse every config its
+            //operator signs until the clock catches up
             const newSet = changes.grow.newSet
             const self = kps[5]
             const c1Raw = rawConfig(newSet, {decimals: 30})
             const c2Raw = rawConfig(newSet, {decimals: 31})
-            const {settings, nonces} = installWithNonces({currentConfig: new Config(rawConfig(newSet, {decimals: 29})), self})
-            const c1Signatures = newSet.slice(0, 4).map(kp => sign(c1Raw, kp, {nonce: 1_000}))
-            await handler.handle({}, {data: {currentConfig: envelope(c1Raw, c1Signatures)}})
-            expect(nonces[nonceManager.nonceTypes.CONFIG_FLOOR]).toBe(1_000)
-            expect(nonces[nonceManager.nonceTypes.CONFIG]).toBeUndefined()
+            const {settings, nonces} = installWithNonces({currentConfig: new Config(c1Raw), self})
+            nonces[nonceManager.nonceTypes.CONFIG_FLOOR] = 1_000
 
             const c2Signatures = [0, 1, 2].map(i => sign(c2Raw, kps[i], {nonce: 2_000 + i}))
             c2Signatures.push(sign(c2Raw, self, {nonce: 900})) //this node's own vote, on a lagging clock
             await handler.handle({}, {data: {currentConfig: envelope(c2Raw, c2Signatures)}})
 
-            expect(settings.setConfig).toHaveBeenCalledTimes(2)
+            expect(settings.setConfig).toHaveBeenCalledTimes(1)
             expect(settings.config.getHash()).toBe(new Config(c2Raw).getHash())
             expect(nonces[nonceManager.nonceTypes.CONFIG]).toBe(900) //its own vote is recorded as it was cast
         })
@@ -985,7 +1092,7 @@ describe('ConfigHandler after a node-set change', () => {
             const olderRaw = rawConfig(newSet, {decimals: 32})
             const newerRaw = rawConfig(newSet, {decimals: 33})
             const signatures = newSet.slice(0, 4).map((kp, i) => sign(newerRaw, kp, {nonce: nextNonce + i}))
-            const {settings, nonces} = installWithNonces({currentConfig: new Config(olderRaw), self: kps[5]})
+            const {settings, nonces} = installWithNonces({currentConfig: new Config(olderRaw), self: kps[3]})
             settings.setConfig.mockImplementationOnce(() => Promise.reject(new Error('ENOSPC: no space left on device')))
 
             await handler.handle({}, {data: {currentConfig: envelope(newerRaw, signatures)}})
@@ -998,6 +1105,154 @@ describe('ConfigHandler after a node-set change', () => {
             await handler.handle({}, {data: {currentConfig: envelope(newerRaw, signatures)}})
 
             expect(settings.config.getHash()).toBe(new Config(newerRaw).getHash())
+        })
+    })
+})
+
+describe('a node whose own key is not in the node set it holds', () => {
+    const logger = require('../../../src/logger')
+    //a node removed earlier and now added again: the config it holds lists the three other nodes only
+    const self = Keypair.random()
+    const heldRaw = rawConfig(nodeKps)
+    const addedRaw = rawConfig([...nodeKps, self])
+    const heldHash = new Config(heldRaw).getHash()
+    const receivedHash = new Config(addedRaw).getHash()
+    let handler
+
+    beforeEach(() => {
+        jest.clearAllMocks()
+        nonceManager.getNonce.mockReturnValue(0)
+        handler = new ConfigHandler()
+    })
+
+    /**
+     * @returns {object} the mocked settings manager of this node, holding the config of the three other nodes
+     */
+    function holdOthers() {
+        return installSettings({currentConfig: new Config(heldRaw), self})
+    }
+
+    /**
+     * @param {object} settings - mocked settings manager
+     */
+    function expectRefusedWithoutApproval(settings) {
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(settings.raiseConfigFloor).not.toHaveBeenCalled()
+        expect(settings.raisePendingConfigFloor).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledWith({msg: missingApprovalMsg, receivedHash, heldHash})
+    }
+
+    test('takes a config that adds it when a majority of the held set and its own key approved', async () => {
+        const settings = holdOthers()
+        const approved = [sign(addedRaw, kpA), sign(addedRaw, kpB), sign(addedRaw, self)]
+        await handler.handle({}, {data: {currentConfig: envelope(addedRaw, approved)}})
+        expect(settings.setConfig).toHaveBeenCalledTimes(1)
+        expect(settings.setConfig.mock.calls[0][0].getHash()).toBe(receivedHash)
+        //its own signature is not among the counted ones, so it sets no nonce
+        expect(settings.setConfig.mock.calls[0][1]).toBeNull()
+    })
+
+    test('refuses it without its own approval, although a majority of the held set approved', async () => {
+        const settings = holdOthers()
+        await handler.handle({}, {data: {currentConfig: envelope(addedRaw, [sign(addedRaw, kpA), sign(addedRaw, kpB)])}})
+        expectRefusedWithoutApproval(settings)
+    })
+
+    test('refuses it with its own approval and no majority of the held set', async () => {
+        const settings = holdOthers()
+        //its own key is no member of the held set, so it does not count toward that set's majority
+        await handler.handle({}, {data: {currentConfig: envelope(addedRaw, [sign(addedRaw, kpA), sign(addedRaw, self)])}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(logger.warn).toHaveBeenCalledWith({msg: 'Refusing the current config', receivedHash, heldHash})
+    })
+
+    test('a rejection under its own key is no approval', async () => {
+        const settings = holdOthers()
+        await handler.handle({}, {
+            data: {currentConfig: envelope(addedRaw, [sign(addedRaw, kpA), sign(addedRaw, kpB), sign(addedRaw, self, {rejected: true})])}
+        })
+        expectRefusedWithoutApproval(settings)
+    })
+
+    test('an entry under its own key that does not verify is no approval', async () => {
+        const settings = holdOthers()
+        const forged = {pubkey: self.publicKey(), nonce: 1_700_000_050_000, signature: 'ab'.repeat(64)}
+        await handler.handle({}, {data: {currentConfig: envelope(addedRaw, [sign(addedRaw, kpA), sign(addedRaw, kpB), forged])}})
+        expectRefusedWithoutApproval(settings)
+    })
+
+    test('schedules an update that adds it when a majority of the held set and its own key approved, and not without its own approval', async () => {
+        const settings = holdOthers()
+        const echo = envelope(heldRaw, [sign(heldRaw, kpA), sign(heldRaw, kpB)])
+        const others = [sign(addedRaw, kpA), sign(addedRaw, kpB)]
+        await handler.handle({}, {data: {currentConfig: echo, pendingConfig: envelope(addedRaw, others)}})
+        expect(settings.setPendingConfig).not.toHaveBeenCalled()
+
+        await handler.handle({}, {data: {currentConfig: echo, pendingConfig: envelope(addedRaw, [...others, sign(addedRaw, self)])}})
+        expect(settings.setPendingConfig).toHaveBeenCalledTimes(1)
+        expect(settings.setPendingConfig.mock.calls[0][0].config.getHash()).toBe(receivedHash)
+        //its own signature is not among the counted ones, so it sets no nonce
+        expect(settings.setPendingConfig.mock.calls[0][1]).toBeNull()
+    })
+
+    test('its own approval is not logged among the signatures that do not count', async () => {
+        const doNotCountMsg = 'Config envelope carries signatures that do not count'
+        const approved = [sign(addedRaw, kpA), sign(addedRaw, kpB), sign(addedRaw, self)]
+        holdOthers()
+        await handler.handle({}, {data: {currentConfig: envelope(addedRaw, [...approved, sign(addedRaw, outsider)])}})
+        expect(logger.warn).toHaveBeenCalledWith({msg: doNotCountMsg, invalid: [], unknown: [outsider.publicKey()]})
+
+        //nothing else is left to report
+        logger.warn.mockClear()
+        holdOthers()
+        await handler.handle({}, {data: {currentConfig: envelope(addedRaw, approved)}})
+        expect(logger.warn).not.toHaveBeenCalledWith(expect.objectContaining({msg: doNotCountMsg}))
+
+        //a rejection under its own key is no approval, and is listed
+        logger.warn.mockClear()
+        holdOthers()
+        await handler.handle({}, {
+            data: {currentConfig: envelope(addedRaw, [sign(addedRaw, kpA), sign(addedRaw, kpB), sign(addedRaw, self, {rejected: true})])}
+        })
+        expect(logger.warn).toHaveBeenCalledWith({msg: doNotCountMsg, invalid: [], unknown: [self.publicKey()]})
+    })
+
+    test('refuses a superseded config although it carries its real approval', async () => {
+        const settings = holdOthers()
+        //the config this node holds was adopted after the held set signed this one
+        const floor = 1_799_999_999_999
+        const stored = {[nonceManager.nonceTypes.CONFIG]: floor, [nonceManager.nonceTypes.CONFIG_FLOOR]: floor}
+        nonceManager.getNonce.mockImplementation(type => stored[type] || 0)
+        //its own approval is newer than the floor, but it is not among the counted signatures
+        const signatures = [sign(addedRaw, kpA), sign(addedRaw, kpB), sign(addedRaw, self, {nonce: floor + 1_000})]
+        await handler.handle({}, {data: {currentConfig: envelope(addedRaw, signatures)}})
+        expect(settings.setConfig).not.toHaveBeenCalled()
+        expect(settings.raiseConfigFloor).not.toHaveBeenCalled()
+        expect(settings.raisePendingConfigFloor).not.toHaveBeenCalled()
+        expect(settings.config.getHash()).toBe(heldHash)
+        expect(logger.error).toHaveBeenCalledWith({
+            msg: 'Config envelope is superseded: every counted signature predates the stored nonce',
+            highestNonce: 1_700_000_050_000,
+            currentNonce: floor,
+            nonceType: nonceManager.nonceTypes.CONFIG
+        })
+        expect(logger.warn).toHaveBeenCalledWith({msg: 'Refusing the current config', receivedHash, heldHash})
+    })
+
+    test('refuses a superseded update although it carries its real approval', async () => {
+        const settings = holdOthers()
+        const floor = 1_799_999_999_999
+        nonceManager.getNonce.mockImplementation(type => (type === nonceManager.nonceTypes.PENDING_CONFIG ? floor : 0))
+        const echo = envelope(heldRaw, [sign(heldRaw, kpA), sign(heldRaw, kpB)])
+        const signatures = [sign(addedRaw, kpA), sign(addedRaw, kpB), sign(addedRaw, self, {nonce: floor + 1_000})]
+        await handler.handle({}, {data: {currentConfig: echo, pendingConfig: envelope(addedRaw, signatures)}})
+        expect(settings.setPendingConfig).not.toHaveBeenCalled()
+        expect(settings.pendingConfig).toBeNull()
+        expect(logger.error).toHaveBeenCalledWith({
+            msg: 'Config envelope is superseded: every counted signature predates the stored nonce',
+            highestNonce: 1_700_000_050_000,
+            currentNonce: floor,
+            nonceType: nonceManager.nonceTypes.PENDING_CONFIG
         })
     })
 })

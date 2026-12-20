@@ -38,6 +38,21 @@ describe('makeRequest with SSRF validation', () => {
         expect(options.timeout).toBe(5000)
     })
 
+    test('only an encrypted body may be longer than the limit, by the bytes encryption adds', async () => {
+        const sent = async gatewaySignature => {
+            mockRequest.mockClear()
+            //the mocked answer is not signed, so a signed request is refused after it was handed to axios
+            await makeRequest('http://8.8.8.8/hook', {validateSsrf: true, method: 'POST', data: {a: 1}, gatewaySignature}).catch(() => {})
+            return mockRequest.mock.calls[0][0]
+        }
+        expect((await sent(undefined)).maxBodyLength).toBe(1048576)
+        expect((await sent({key: 'k', target: '/n'})).maxBodyLength).toBe(1048576)
+        expect((await sent({key: 'k', target: '/n', encryptBody: false})).maxBodyLength).toBe(1048576)
+        const encrypted = await sent({key: 'k', target: '/n', encryptBody: true})
+        expect(encrypted.maxBodyLength).toBe(1048605)
+        expect(encrypted.maxContentLength).toBe(1048576)
+    })
+
     test('an environment proxy cannot take the request off the pinned agents', async () => {
         await makeRequest('http://8.8.8.8/hook', {validateSsrf: true})
         expect(mockRequest.mock.calls[0][0].proxy).toBe(false)

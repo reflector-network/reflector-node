@@ -96,7 +96,7 @@ describe('the node image keeps the seed off command lines and drops root', () =>
 
     test('promtail pushes over http(s) even when orchestratorUrl is wss or ws', () => {
         const startnode = read('docker/startnode')
-        expect(startnode).toContain("LOKI_BASE_URL=$(printf '%s' \"$ORCHESTRATOR_URL\" | sed -e 's|^[Ww][Ss][Ss]://|https://|' -e 's|^[Ww][Ss]://|http://|')")
+        expect(startnode).toContain("LOKI_BASE_URL=$(printf '%s' \"$ORCHESTRATOR_URL\" | sed -e 's|^[Ww][Ss][Ss]://|https://|' -e 's|^[Ww][Ss]://|http://|' -e 's|/*$||')")
         expect(startnode).toContain('s|__ORCHESTRATOR_URL__|${LOKI_BASE_URL}|g')
     })
 
@@ -105,6 +105,28 @@ describe('the node image keeps the seed off command lines and drops root', () =>
         expect(programs).toHaveLength(2)
         for (const program of programs)
             expect(program).toMatch(/^user=node$/m)
+    })
+
+    test('supervisord caps the console logs it keeps', () => {
+        const [main, ...programs] = read('docker/supervisord.conf').split('[program:')
+        expect(main).toMatch(/^logfile=\/dev\/null$/m)
+        expect(main).toMatch(/^logfile_maxbytes=0$/m)
+        expect(programs).toHaveLength(2)
+        for (const program of programs) {
+            expect(program).toMatch(/^stdout_logfile_maxbytes=10MB$/m)
+            expect(program).toMatch(/^stdout_logfile_backups=1$/m)
+            expect(program).toMatch(/^stderr_logfile_maxbytes=10MB$/m)
+            expect(program).toMatch(/^stderr_logfile_backups=1$/m)
+        }
+    })
+
+    test('promtail retries a batch for about two hours', () => {
+        const template = read('docker/promtail/config.yml.template')
+        const clients = template.slice(template.indexOf('clients:'), template.indexOf('scrape_configs:'))
+        expect(clients).toContain('    backoff_config:\n')
+        expect(clients).toMatch(/^ {6}min_period: 500ms$/m)
+        expect(clients).toMatch(/^ {6}max_period: 5m$/m)
+        expect(clients).toMatch(/^ {6}max_retries: 38$/m)
     })
 })
 
@@ -214,6 +236,9 @@ describeWithBash('docker/startnode, run with stand-ins for the image tools', () 
         ['WSS://orchestrator.example.com', 'https://orchestrator.example.com'],
         ['https://orchestrator.example.com', 'https://orchestrator.example.com'],
         ['https://orchestrator.example.com/base', 'https://orchestrator.example.com/base'],
+        ['https://orchestrator.example.com/', 'https://orchestrator.example.com'],
+        ['wss://orchestrator.example.com//', 'https://orchestrator.example.com'],
+        ['https://orchestrator.example.com/base/', 'https://orchestrator.example.com/base'],
         ['ws://37.27.4.105:12274', 'http://37.27.4.105:12274'],
         ['http://37.27.4.105:12274', 'http://37.27.4.105:12274']
     ])('orchestratorUrl %s pushes to %s', (orchestratorUrl, base) => {

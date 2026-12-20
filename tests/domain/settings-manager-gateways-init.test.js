@@ -32,6 +32,7 @@ const container = require('../../src/domain/container')
 const dataSourcesManager = require('../../src/domain/data-sources-manager')
 const {makeRequest} = require('../../src/utils/requests-helper')
 const SettingsManager = require('../../src/domain/settings-manager')
+const gatewayModes = require('../../src/domain/gateway-modes')
 const SubscriptionsRunner = require('../../src/domain/runners/subscriptions-runner')
 const {checkGateways} = require('../../src/utils/check-gateways')
 
@@ -98,7 +99,7 @@ describe('SettingsManager.init with a gateways.json it cannot use', () => {
             //configured but none usable - the data source manager receives [] and hands the exchanges connector [null]
             expect(manager.gateways.urls).toEqual([])
             expect(dataSourcesManager.setGateways).toHaveBeenCalledTimes(1)
-            expect(dataSourcesManager.setGateways).toHaveBeenLastCalledWith(manager.gateways)
+            expect(dataSourcesManager.setGateways).toHaveBeenLastCalledWith(manager.gateways, [])
             //the operator's file is not rewritten as "no gateways configured"
             expect(fs.readFileSync(gatewaysPath, 'utf8')).toBe(content)
             //one error, naming the file: the placeholder state is never run through validation, which would add a second
@@ -145,7 +146,7 @@ describe('SettingsManager.init with a gateways.json it cannot use', () => {
         expect(manager.gateways.urls).toBe(null)
         expect(manager.gateways.configuredUrls).toEqual([])
         expect(manager.gateways.challenge).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
-        expect(JSON.parse(fs.readFileSync(gatewaysPath, 'utf8'))).toEqual({urls: [], challenge: manager.gateways.challenge})
+        expect(JSON.parse(fs.readFileSync(gatewaysPath, 'utf8'))).toEqual({urls: [], challenge: manager.gateways.challenge, signedOnly: false})
         const runner = await routeOneTrigger(manager)
         expect(runner.__postNotifications).toHaveBeenCalledTimes(1)
         expect(runner.__postNotificationsViaGateway).not.toHaveBeenCalled()
@@ -187,12 +188,104 @@ describe('SettingsManager.init with a gateways.json it cannot use', () => {
         await manager.init()
         manager.setGateways({urls: ['ftp://plain.example.com'], challenge: CHALLENGE})
         expect(manager.gateways.urls).toEqual([])
-        expect(JSON.parse(fs.readFileSync(gatewaysPath, 'utf8'))).toEqual({urls: ['ftp://plain.example.com'], challenge: CHALLENGE})
+        expect(JSON.parse(fs.readFileSync(gatewaysPath, 'utf8'))).toEqual({urls: ['ftp://plain.example.com'], challenge: CHALLENGE, signedOnly: false})
 
         const rebooted = new SettingsManager()
         await rebooted.init()
         expect(rebooted.gateways.urls).toEqual([])
         expect(rebooted.gateways.configuredUrls).toEqual(['ftp://plain.example.com'])
+    })
+})
+
+describe('SettingsManager keeps the signedOnly flag of the gateway list', () => {
+    test('a file without the field boots with signedOnly false and is not rewritten', async () => {
+        const content = JSON.stringify({urls: ['https://gw.example.com'], challenge: CHALLENGE})
+        fs.writeFileSync(gatewaysPath, content)
+        const manager = new SettingsManager()
+
+        await manager.init()
+
+        expect(manager.gateways.signedOnly).toBe(false)
+        expect(dataSourcesManager.setGateways.mock.calls.at(-1)[0].signedOnly).toBe(false)
+        expect(fs.readFileSync(gatewaysPath, 'utf8')).toBe(content)
+    })
+
+    test('a file with signedOnly true boots with it', async () => {
+        fs.writeFileSync(gatewaysPath, JSON.stringify({urls: ['https://gw.example.com'], challenge: CHALLENGE, signedOnly: true}))
+        const manager = new SettingsManager()
+
+        const spy = jest.spyOn(gatewayModes, 'setGateways')
+        let modesCalls
+        try {
+            await manager.init()
+            modesCalls = [...spy.mock.calls]
+        } finally {
+            spy.mockRestore()
+        }
+
+        expect(manager.gateways.signedOnly).toBe(true)
+        expect(modesCalls.at(-1)[0].signedOnly).toBe(true)
+        const [handedGateways, signedUrls] = dataSourcesManager.setGateways.mock.calls.at(-1)
+        expect(handedGateways.signedOnly).toBe(true)
+        expect(signedUrls).toEqual(manager.gateways.urls)
+        expect(signedUrls).toEqual(['https://gw.example.com'])
+    })
+
+    test('a file with signedOnly that is not a boolean fails closed like an unusable file and is not rewritten', async () => {
+        const content = JSON.stringify({urls: ['https://gw.example.com'], challenge: CHALLENGE, signedOnly: 'yes'})
+        fs.writeFileSync(gatewaysPath, content)
+        const manager = new SettingsManager()
+
+        await manager.init()
+
+        expect(manager.gateways.urls).toEqual([])
+        expect(manager.gateways.configuredUrls).toEqual([''])
+        expect(manager.gateways.signedOnly).toBe(false)
+        expect(fs.readFileSync(gatewaysPath, 'utf8')).toBe(content)
+        expect(logger.error).toHaveBeenCalledTimes(1)
+        expect(logger.error.mock.calls[0][0].msg).toBe(unusableFileMessage)
+    })
+
+    test('an empty list with signedOnly that is not a boolean is refused too, even without a challenge', async () => {
+        const content = JSON.stringify({urls: [], signedOnly: 'yes'})
+        fs.writeFileSync(gatewaysPath, content)
+        const manager = new SettingsManager()
+
+        await manager.init()
+
+        expect(manager.gateways.urls).toEqual([])
+        expect(manager.gateways.configuredUrls).toEqual([''])
+        expect(fs.readFileSync(gatewaysPath, 'utf8')).toBe(content)
+    })
+
+    test('setGateways writes the flag, and a missing one is written as false', async () => {
+        fs.rmSync(gatewaysPath, {force: true})
+        const manager = new SettingsManager()
+        await manager.init()
+        expect(JSON.parse(fs.readFileSync(gatewaysPath, 'utf8'))).toEqual({urls: [], challenge: manager.gateways.challenge, signedOnly: false})
+
+        manager.setGateways({urls: ['https://gw.example.com'], challenge: CHALLENGE, signedOnly: true})
+        expect(manager.gateways.signedOnly).toBe(true)
+        expect(JSON.parse(fs.readFileSync(gatewaysPath, 'utf8'))).toEqual({urls: ['https://gw.example.com'], challenge: CHALLENGE, signedOnly: true})
+
+        manager.setGateways({urls: ['https://gw.example.com'], challenge: CHALLENGE})
+        expect(manager.gateways.signedOnly).toBe(false)
+        expect(JSON.parse(fs.readFileSync(gatewaysPath, 'utf8')).signedOnly).toBe(false)
+    })
+
+    test('setGateways with a signedOnly that is not a boolean throws and leaves gateways and the file as they were', async () => {
+        fs.writeFileSync(gatewaysPath, JSON.stringify({urls: ['https://gw.example.com'], challenge: CHALLENGE, signedOnly: true}))
+        const manager = new SettingsManager()
+        await manager.init()
+        const before = manager.gateways
+        const fileBefore = fs.readFileSync(gatewaysPath, 'utf8')
+
+        for (const signedOnly of ['yes', 1, null, []])
+            expect(() => manager.setGateways({urls: ['https://other.example.com'], challenge: 'other', signedOnly}))
+                .toThrow('Gateway signedOnly must be a boolean')
+
+        expect(manager.gateways).toBe(before)
+        expect(fs.readFileSync(gatewaysPath, 'utf8')).toBe(fileBefore)
     })
 })
 
