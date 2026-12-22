@@ -192,6 +192,18 @@ describe('attempt 2 reads the round again', () => {
         expect(logger.error).not.toHaveBeenCalled()
     })
 
+    test('a round priced in attempt 2 is limited by the same step, and the entries are loaded once', async () => {
+        const mask = Buffer.alloc(32, 0)
+        mask[0] = 1
+        mockEntries.mockResolvedValue({[TICK - timeframe]: {mask, prices: [1000n]}})
+        reads([fail(notHeld), prices(2000n)])
+        const {result, error} = await runRound()
+        expect(error).toBeUndefined()
+        expect(result).toBe(true)
+        expect(builds).toEqual([{at: attempt2At, prices: [1100n], fee: 800, maxTime: attempt2MaxTime()}])
+        expect(mockEntries).toHaveBeenCalledTimes(1)
+    })
+
     test('lacks data, round on chain at sync + 40 s: one warning from attempt 1, then false, no read, no build, no error', async () => {
         const times = reads([fail(notHeld), prices(150n)])
         chain(onChain)
@@ -417,10 +429,10 @@ describe('attempt 2 reads the round again', () => {
             expect(builds).toHaveLength(1)
         })
 
-        test('an oracle loads no history', async () => {
+        test('an oracle that lacked data in attempt 1 loads its history once for both attempts, as a beam does', async () => {
             reads([fail(notHeld), prices(101n)])
             await runRound(ContractTypes.ORACLE)
-            expect(mockEntries).not.toHaveBeenCalled()
+            expect(mockEntries).toHaveBeenCalledTimes(1)
         })
     })
 

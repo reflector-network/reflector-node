@@ -71,7 +71,10 @@ function calculationRecord(entry) {
 function feedOrigin(calculated, published) {
     if (!calculated)
         return published ? 'last on-chain price' : 'no price'
-    return published ? 'calculated' : 'below threshold'
+    if (!published)
+        return 'below threshold'
+    //a published price that differs from the calculated one was moved to the step from the last price on chain
+    return published === calculated ? 'calculated' : 'capped'
 }
 
 /**
@@ -94,9 +97,11 @@ function warnRecordFailed(err, describe) {
  * @param {object} entry - trail entry of one asset
  * @param {bigint} calculatedPrice - the price calculated in this round (0n: none)
  * @param {bigint} publishedPrice - the price that goes into the update (0n: not published)
+ * @param {bigint} [lastPrice] - the last price on chain (0n or undefined: none); written for the origin capped only
  * @returns {object} the feed record
  */
-function feedRecord(contractId, timestamp, entry, calculatedPrice, publishedPrice) {
+function feedRecord(contractId, timestamp, entry, calculatedPrice, publishedPrice, lastPrice) {
+    const origin = feedOrigin(calculatedPrice, publishedPrice)
     return {
         msg: priceTrailMessage,
         contract: contractId,
@@ -105,7 +110,8 @@ function feedRecord(contractId, timestamp, entry, calculatedPrice, publishedPric
         source: entry.source,
         price: amount(publishedPrice),
         calculated: amount(calculatedPrice),
-        origin: feedOrigin(calculatedPrice, publishedPrice),
+        origin,
+        ...(origin === 'capped' && lastPrice ? {last: amount(lastPrice)} : {}),
         rule: entry.rule,
         ...calculationRecord(entry)
     }
@@ -119,15 +125,16 @@ function feedRecord(contractId, timestamp, entry, calculatedPrice, publishedPric
  * @param {Array<object|null|undefined>} trail - per asset, from getPricesForContract; no record for an empty entry
  * @param {bigint[]} calculated - the prices calculated in this round (0n: none)
  * @param {bigint[]} published - the prices that go into the update (0n: not published)
+ * @param {bigint[]} [last] - the last prices on chain (0n: none)
  */
-function logFeedPrices(contractId, timestamp, trail, calculated, published) {
+function logFeedPrices(contractId, timestamp, trail, calculated, published, last) {
     if (!Array.isArray(trail))
         return
     for (let i = 0; i < trail.length; i++) {
         try {
             const entry = trail[i]
             if (entry)
-                logger.info(feedRecord(contractId, timestamp, entry, calculated?.[i], published?.[i]))
+                logger.info(feedRecord(contractId, timestamp, entry, calculated?.[i], published?.[i], last?.[i]))
         } catch (err) {
             warnRecordFailed(err, () => ({contract: contractId, timestamp, assetIndex: i}))
         }

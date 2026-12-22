@@ -34,6 +34,25 @@ describe('the price trail', () => {
         logFeedPrices('C1', 300000, [entry], [calculated], [published])
         expect(logger.info.mock.calls[0][0]).toMatchObject({price: published.toString(), calculated: calculated.toString(), origin})
     })
+    test('a price moved to the step has the origin capped and carries the last price', () => {
+        logFeedPrices('C1', 300000, [entry], [300n], [210n], [200n])
+        expect(logger.info.mock.calls[0][0]).toMatchObject({price: '210', calculated: '300', origin: 'capped', last: '200'})
+    })
+    test.each([
+        [300n, 300n, 'calculated'],
+        [0n, 280n, 'last on-chain price'],
+        [300n, 0n, 'below threshold'],
+        [0n, 0n, 'no price']
+    ])('calculated %s and published %s keep the origin %s and carry no last price', (calculated, published, origin) => {
+        logFeedPrices('C1', 300000, [entry], [calculated], [published], [200n])
+        expect(logger.info.mock.calls[0][0]).toMatchObject({origin})
+        expect(logger.info.mock.calls[0][0]).not.toHaveProperty('last')
+    })
+    test('a call without the last prices writes the record as before', () => {
+        logFeedPrices('C1', 300000, [entry], [300n], [300n])
+        expect(logger.info.mock.calls[0][0]).toMatchObject({origin: 'calculated'})
+        expect(logger.info.mock.calls[0][0]).not.toHaveProperty('last')
+    })
     test('a notification records both sides', () => {
         logSubscriptionPrice({contractId: 'S1', subscriptionId: 7n, timestamp: 300000, price: 150n, calculated: 150n, trail: {base: {fixed: true, asset: 'USD'}, quote: entry}})
         expect(logger.info.mock.calls[0][0]).toMatchObject({

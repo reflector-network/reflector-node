@@ -109,10 +109,10 @@ describe('__loadPriceUpdateHistory window', () => {
         expect(mockEntries.calls.flat().length).toBe(HEARTBEAT_2H / TIMEFRAME_5M)
     })
 
-    test('the plain oracle type still returns before the load', async () => {
+    test('the plain oracle type loads the entries too, in one read', async () => {
         const runner = new OracleRunner(CONTRACT_ID, ContractTypes.ORACLE)
         await runner.__getPricesToUpdate([0n], NOW, HEARTBEAT_2H, TIMEFRAME_5M, [{code: 'BTC'}])
-        expect(mockEntries.calls.length).toBe(0)
+        expect(mockEntries.calls.length).toBe(1)
     })
 
     test('an rpc failure makes the node abstain instead of signing a different payload', async () => {

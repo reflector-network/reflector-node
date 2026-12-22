@@ -28,8 +28,8 @@ const TF = 5 * 60 * 1000
 const HB = 2 * 60 * 60 * 1000
 const B = 1000 * HB //a heartbeat boundary
 const ASSETS = [{code: 'A', threshold: 10}, {code: 'B', threshold: 10}]
-//asset A moved 1 ppb (below its 10 permille threshold), asset B moved 50% (above it)
-const CURRENT = [1_000_000_001n, 3_000_000_000n]
+//asset A moved 1 ppb (below its 10 permille threshold), asset B moved 3% (above it, inside the 10% step)
+const CURRENT = [1_000_000_001n, 2_060_000_000n]
 const ON_CHAIN = [1_000_000_000n, 2_000_000_000n]
 
 /**
@@ -98,8 +98,8 @@ describe('restarted vs long-running node', () => {
         const fresh = await tick(restarted, T2)
 
         //both see only L, older than the boundary: both take the heartbeat branch and sign the same payload
-        expect(long).toEqual({payload: [1_000_000_001n, 3_000_000_000n], isHeartbeatUpdate: true})
-        expect(fresh).toEqual({payload: [1_000_000_001n, 3_000_000_000n], isHeartbeatUpdate: true})
+        expect(long).toEqual({payload: [1_000_000_001n, 2_060_000_000n], isHeartbeatUpdate: true})
+        expect(fresh).toEqual({payload: [1_000_000_001n, 2_060_000_000n], isHeartbeatUpdate: true})
     })
 
     test('steady state: both nodes see the same chain -> identical decision and payload', async () => {
@@ -113,8 +113,8 @@ describe('restarted vs long-running node', () => {
         const long = await tick(longRunning, T2)
         const fresh = await tick(restarted, T2)
 
-        expect(long).toEqual({payload: [0n, 3_000_000_000n], isHeartbeatUpdate: false})
-        expect(fresh).toEqual({payload: [0n, 3_000_000_000n], isHeartbeatUpdate: false})
+        expect(long).toEqual({payload: [0n, 2_060_000_000n], isHeartbeatUpdate: false})
+        expect(fresh).toEqual({payload: [0n, 2_060_000_000n], isHeartbeatUpdate: false})
     })
 })
 

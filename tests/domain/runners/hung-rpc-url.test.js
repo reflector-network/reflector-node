@@ -97,9 +97,9 @@ const TICK = 1000 * HEARTBEAT + 3 * TIMEFRAME
 const NEXT_TICK = TICK + TIMEFRAME
 const WORKER_DELAY = 20_000
 const ON_CHAIN = [1_000_000_000n, 2_000_000_000n]
-//asset 0 moved 1 ppb (below its 10 permille threshold), asset 1 moved 50% (above it)
-const CURRENT = [1_000_000_001n, 3_000_000_000n]
-const SIGNED = [0n, 3_000_000_000n]
+//asset 0 moved 1 ppb (below its 10 permille threshold), asset 1 moved 3% (above it, inside the 10% step)
+const CURRENT = [1_000_000_001n, 2_060_000_000n]
+const SIGNED = [0n, 2_060_000_000n]
 const ownKp = Keypair.random()
 //three nodes: this node's own signature is never a majority, so nothing here is submitted
 const cluster = [ownKp, Keypair.random(), Keypair.random()]

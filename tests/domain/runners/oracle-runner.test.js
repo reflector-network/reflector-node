@@ -1,5 +1,6 @@
 /*eslint-disable no-undef */
 const {ContractTypes} = require('@reflector/reflector-shared')
+const logger = require('../../../src/logger')
 const OracleRunner = require('../../../src/domain/runners/oracle-runner')
 
 const CONTRACT_ID = 'CBIJBDNZNF4X35BJ4FFZWCDBSCKOP5NB4PLG4SNENRMLAPYG4P5FM6VN'
@@ -103,15 +104,98 @@ describe('OracleRunner', () => {
 
     describe('__getPricesToUpdate', () => {
         describe('for ORACLE type', () => {
-            test('returns prices unchanged (no heartbeat or threshold logic)', async () => {
+            const tick = 2 * HEARTBEAT_2H + TIMEFRAME_5M
+            const lastRound = tick - TIMEFRAME_5M
+            const row = values => {
+                const prices = Array(ASSET_COUNT).fill(0n)
+                values.forEach((value, i) => {
+                    prices[i] = value
+                })
+                return prices
+            }
+            const publish = (cache, current, assets = makeAssets()) =>
+                makeRunner({type: ContractTypes.ORACLE, cache}).__getPricesToUpdate(row(current), tick, HEARTBEAT_2H, TIMEFRAME_5M, assets)
+
+            beforeEach(() => logger.warn.mockClear())
+
+            test('a price within one step of the last price on chain is published as calculated', async () => {
+                const out = await publish([[lastRound, row([1_000_000_000n])]], [1_050_000_000n])
+                expect(out[0]).toBe(1_050_000_000n)
+                expect(logger.warn).not.toHaveBeenCalled()
+            })
+
+            test('a price beyond the step is published at the step, up and down, with a warning', async () => {
+                const out = await publish([[lastRound, row([1_000_000_000n, 2_000_000_000n])]], [1_200_000_000n, 1_000_000_000n])
+                expect(out[0]).toBe(1_100_000_000n)
+                expect(out[1]).toBe(1_800_000_000n)
+                expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({
+                    msg: 'Price step limited', contract: CONTRACT_ID, timestamp: tick, asset: 'A0',
+                    last: '1000000000', calculated: '1200000000', published: '1100000000'
+                }))
+                expect(logger.warn).toHaveBeenCalledTimes(2)
+            })
+
+            test('when the previous round is missing, the newest older price is the reference and the step is the same', async () => {
+                const out = await publish([[tick - 3 * TIMEFRAME_5M, row([1_000_000_000n])]], [1_200_000_000n])
+                expect(out[0]).toBe(1_100_000_000n)
+            })
+
+            test('an older entry is the reference for an asset that the newest entry holds no price for', async () => {
+                const cache = [[lastRound, row([0n, 2_000_000_000n])], [tick - 2 * TIMEFRAME_5M, row([1_000_000_000n, 1n])]]
+                const out = await publish(cache, [1_200_000_000n, 2_500_000_000n])
+                expect(out[0]).toBe(1_100_000_000n)
+                expect(out[1]).toBe(2_200_000_000n)
+            })
+
+            test.each([
+                ['no entries', []],
+                ['entries without a price for the asset', [[lastRound, row([])]]]
+            ])('with %s the asset is published as calculated', async (label, cache) => {
+                const out = await publish(cache, [1_200_000_000n])
+                expect(out[0]).toBe(1_200_000_000n)
+            })
+
+            test('an asset whose index is past the stored prices is published as calculated', async () => {
+                const out = await publish([[lastRound, [1_000_000_000n]]], [1_200_000_000n, 777n])
+                expect(out[0]).toBe(1_100_000_000n)
+                expect(out[1]).toBe(777n)
+            })
+
+            test('an asset without a calculated price stays without one', async () => {
+                const out = await publish([[lastRound, row([1_000_000_000n])]], [0n])
+                expect(out[0]).toBe(0n)
+            })
+
+            test('an inactive asset is left as it is', async () => {
+                const assets = makeAssets()
+                assets[0] = null
+                const out = await publish([[lastRound, row([1_000_000_000n])]], [1_200_000_000n], assets)
+                expect(out[0]).toBe(1_200_000_000n)
+            })
+
+            test('a small move is still published: this type has no threshold', async () => {
+                const assets = makeAssets()
+                assets[0] = asset('A0', 10_000_000)
+                const out = await publish([[lastRound, row([1_000_000_000n])]], [1_000_000_001n], assets)
+                expect(out[0]).toBe(1_000_000_001n)
+            })
+
+            test('the loaded entries are traced for this type too', async () => {
+                logger.trace.mockClear()
+                await publish([[lastRound, row([1_000_000_000n])], [tick - 2 * TIMEFRAME_5M, row([1n])]], [1_000_000_000n])
+                expect(logger.trace).toHaveBeenCalledWith(expect.objectContaining({
+                    msg: 'Checking price updates', contract: CONTRACT_ID, timestamp: tick, entries: 2, mostRecentLoaded: lastRound
+                }))
+            })
+
+            test('a failed load makes the node abstain', async () => {
                 const runner = makeRunner({type: ContractTypes.ORACLE})
-                const input = Array(ASSET_COUNT).fill(0n)
-                input[0] = 42n
-                const out = await runner.__getPricesToUpdate(
-                    input, 1_000_000_000_000, HEARTBEAT_2H, TIMEFRAME_5M, makeAssets()
-                )
-                expect(out).toBe(input) //same reference — no transformation
-                expect(out[0]).toBe(42n)
+                runner.__loadPriceUpdateHistory = () => {
+                    runner.__historyLoadFailed = true
+                    return Promise.resolve()
+                }
+                await expect(runner.__getPricesToUpdate(row([1n]), tick, HEARTBEAT_2H, TIMEFRAME_5M, makeAssets()))
+                    .rejects.toThrow('Price history load failed; abstaining from this tick')
             })
         })
 
@@ -266,14 +350,14 @@ describe('OracleRunner', () => {
                     const runner = makeRunner({cache: [[boundary, cached]]})
 
                     const current = Array(ASSET_COUNT).fill(0n)
-                    current[0] = 2_000_000_000n //100% diff
+                    current[0] = 1_030_000_000n //3% diff, inside the 10% step
                     const assets = makeAssets()
                     assets[0] = asset('A0', 1) //tiny threshold
 
                     const out = await runner.__getPricesToUpdate(
                         current, nonHeartbeatTick, HEARTBEAT_2H, TIMEFRAME_5M, assets
                     )
-                    expect(out[0]).toBe(2_000_000_000n)
+                    expect(out[0]).toBe(1_030_000_000n)
                 })
 
                 test('skips assets with no current price (leaves them as 0n)', async () => {
@@ -305,6 +389,47 @@ describe('OracleRunner', () => {
                         current, nonHeartbeatTick, HEARTBEAT_2H, TIMEFRAME_5M, assets
                     )
                     expect(out[0]).toBe(42n)
+                })
+            })
+
+            describe('the step limit', () => {
+                const boundary = 2 * HEARTBEAT_2H
+                const oneMinute = 60 * 1000
+                const row = values => {
+                    const prices = Array(ASSET_COUNT).fill(0n)
+                    values.forEach((value, i) => {
+                        prices[i] = value
+                    })
+                    return prices
+                }
+                const assets = () => {
+                    const list = makeAssets()
+                    list[0] = asset('A0', 2) //0.2%, below the 2% step
+                    list[1] = asset('A1', 30) //3%, above the 2% step
+                    return list
+                }
+
+                test('the threshold is checked with the calculated price and the price at the step is published', async () => {
+                    const runner = makeRunner({cache: [[boundary, row([1_000_000_000n, 2_000_000_000n])]]})
+                    const current = row([1_050_000_000n, 2_100_000_000n])
+                    const out = await runner.__getPricesToUpdate(current, boundary + oneMinute, HEARTBEAT_2H, oneMinute, assets())
+                    expect(out[0]).toBe(1_020_000_000n)
+                    expect(out[1]).toBe(2_040_000_000n)
+                })
+
+                test('a calculated price below the threshold is not published', async () => {
+                    const runner = makeRunner({cache: [[boundary, row([1_000_000_000n, 2_000_000_000n])]]})
+                    const current = row([1_001_000_000n, 2_040_000_000n])
+                    const out = await runner.__getPricesToUpdate(current, boundary + oneMinute, HEARTBEAT_2H, oneMinute, assets())
+                    expect(out[0]).toBe(0n)
+                    expect(out[1]).toBe(0n)
+                })
+
+                test('a heartbeat tick publishes the price at the step, and the last price where nothing was calculated', async () => {
+                    const runner = makeRunner({cache: [[boundary - oneMinute, row([1_000_000_000n, 2_000_000_000n])]]})
+                    const out = await runner.__getPricesToUpdate(row([1_200_000_000n, 0n]), boundary, HEARTBEAT_2H, oneMinute, assets())
+                    expect(out[0]).toBe(1_020_000_000n)
+                    expect(out[1]).toBe(2_000_000_000n)
                 })
             })
 

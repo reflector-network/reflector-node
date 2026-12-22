@@ -2,6 +2,8 @@
 jest.mock('@reflector/reflector-shared', () => ({
     ...jest.requireActual('@reflector/reflector-shared'),
     getOracleContractState: jest.fn(),
+    //no price on chain: nothing to limit
+    getContractEntries: jest.fn(() => Promise.resolve({})),
     buildOraclePriceUpdateTransaction: jest.fn(() => Promise.resolve({}))
 }))
 jest.mock('../../../src/utils', () => ({

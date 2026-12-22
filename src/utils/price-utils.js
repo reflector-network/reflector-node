@@ -188,11 +188,55 @@ function getPriceDiff(oldPrice, newPrice) {
     return Number(percentageDiff)
 }
 
+/**
+ * How far a published price may move from the last price on chain: this many percent of it for each minute of the
+ * timeframe. A whole number; docs/how-it-works.md states the same number
+ * @type {bigint}
+ */
+const priceStepPercentPerMinute = 2n
+
+/**
+ * One minute in milliseconds, times 100 for the percent
+ * @type {bigint}
+ */
+const priceStepDivisor = 60_000n * 100n
+
+/**
+ * A published price moves at most one step from the last price on chain: priceStepPercentPerMinute percent of it for
+ * each minute of the timeframe.
+ * @param {bigint|null|undefined} lastPrice - the last price on chain; 0n, null or undefined when there is none
+ * @param {bigint} calculatedPrice - the price calculated in the round; 0n when there is none
+ * @param {number} timeframe - contract timeframe in milliseconds
+ * @returns {bigint} the price to publish
+ */
+function limitPriceStep(lastPrice, calculatedPrice, timeframe) {
+    if (!Number.isSafeInteger(timeframe) || timeframe <= 0)
+        throw new TypeError('timeframe should be a positive integer')
+    if (typeof calculatedPrice !== 'bigint')
+        throw new TypeError('Price should be expressed as BigInt')
+    if (lastPrice === null || lastPrice === undefined || lastPrice === 0n)
+        return calculatedPrice
+    if (typeof lastPrice !== 'bigint')
+        throw new TypeError('Price should be expressed as BigInt')
+    if (calculatedPrice === 0n)
+        return 0n
+    let step = lastPrice * BigInt(timeframe) * priceStepPercentPerMinute / priceStepDivisor
+    if (step < 1n) { //a very small price can still move
+        step = 1n
+    }
+    if (calculatedPrice > lastPrice + step)
+        return lastPrice + step
+    if (calculatedPrice < lastPrice - step)
+        return lastPrice - step
+    return calculatedPrice
+}
+
 module.exports = {
     getPreciseValue,
     calcCrossPrice,
     getVWAP,
     getMedianPrice,
     getVolumeWeightedPrice,
-    getPriceDiff
+    getPriceDiff,
+    limitPriceStep
 }

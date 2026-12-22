@@ -37,8 +37,8 @@ const HEARTBEAT = 2 * 60 * 60 * 1000
 //three timeframes past a heartbeat boundary: the last on-chain entry is past the boundary, so this is a threshold tick
 const TICK = 1000 * HEARTBEAT + 3 * TIMEFRAME
 const ON_CHAIN = [1_000_000_000n, 2_000_000_000n]
-//asset 0 moved 1 ppb (below its 10 permille threshold), asset 1 moved 50% (above it)
-const CURRENT = [1_000_000_001n, 3_000_000_000n]
+//asset 0 moved 1 ppb (below its 10 permille threshold), asset 1 moved 3% (above it, inside the 10% step)
+const CURRENT = [1_000_000_001n, 2_060_000_000n]
 const TRAIL = [{asset: 'BTC'}, {asset: 'ETH'}]
 
 /**
@@ -116,7 +116,7 @@ describe('a failed history load abstains instead of diverging', () => {
         const healthy = makeNode()
         expect(await healthy.__workerFn(TICK)).toBe(true)
         //the calculated prices stay apart from the thresholded ones that go into the update
-        expect(logFeedPrices).toHaveBeenCalledWith(CONTRACT_ID, TICK, TRAIL, CURRENT, [0n, 3_000_000_000n])
+        expect(logFeedPrices).toHaveBeenCalledWith(CONTRACT_ID, TICK, TRAIL, CURRENT, [0n, 2_060_000_000n], ON_CHAIN)
 
         const failing = makeNode(cache)
         getContractEntries.mockRejectedValueOnce(new Error('rpc down'))
@@ -125,7 +125,7 @@ describe('a failed history load abstains instead of diverging', () => {
         expect(logFeedPrices).toHaveBeenCalledTimes(1)
 
         //the healthy node zeroes the sub-threshold asset against the on-chain reference
-        expect(await signedPayload(healthy)).toEqual([0n, 3_000_000_000n])
+        expect(await signedPayload(healthy)).toEqual([0n, 2_060_000_000n])
         //the failing node builds nothing: no transaction, so no signature to broadcast
         expect(failing.__buildAndSubmitTransaction).not.toHaveBeenCalled()
         expect(await signedPayload(failing)).toBe(null)
@@ -140,7 +140,7 @@ describe('a failed history load abstains instead of diverging', () => {
         expect(await node.__workerFn(TICK)).toBe(false)
 
         expect(node.__buildAndSubmitTransaction).not.toHaveBeenCalled()
-        expect(logFeedPrices).toHaveBeenCalledWith(CONTRACT_ID, TICK, TRAIL, ON_CHAIN, [0n, 0n])
+        expect(logFeedPrices).toHaveBeenCalledWith(CONTRACT_ID, TICK, TRAIL, ON_CHAIN, [0n, 0n], ON_CHAIN)
     })
 
     test('the worker absorbs the abstention and schedules the next tick', async () => {
@@ -167,6 +167,6 @@ describe('a failed history load abstains instead of diverging', () => {
 
         expect(await node.__workerFn(TICK)).toBe(true)
 
-        expect(await signedPayload(node)).toEqual([0n, 3_000_000_000n])
+        expect(await signedPayload(node)).toEqual([0n, 2_060_000_000n])
     })
 })

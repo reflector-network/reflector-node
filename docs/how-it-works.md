@@ -127,6 +127,17 @@ their subscription transactions match. A node that lacks one of those data sourc
 subscription transaction differs whenever such a subscription fires or is due. The subscriptions contract bills by the day since a
 subscription's last charge, so the first charge after a subscription starts to be served also covers the days before.
 
+### The step of a published price
+
+A published price moves at most 2% for each minute of the oracle's timeframe from the last price on chain for the asset: 10% for an oracle with a 5-minute timeframe, 2% for one with a 1-minute timeframe.
+
+- Before a node prices a round, it loads the contract's last price entries. The last price of an asset is the newest one in these entries. When the previous round is missing, it is the price of an older round, and the step stays the same.
+- When the calculated price is further than one step from the last price, the node publishes the price at that step. The next round continues from the published price.
+- A node that cannot load the entries does not sign the round.
+- For an oracle with thresholds, the threshold is checked with the calculated price, and the published price is the limited one.
+
+So a fast move of a price reaches the chain in several rounds: a fall of 30% takes 4 rounds of a 5-minute oracle.
+
 ### Reading the price trail
 
 Any price a node publishes can be traced from its own log. For an oracle feed, a node writes one record per active
@@ -152,8 +163,11 @@ A feed record has these fields:
 - `asset`, `source`: the asset and its data source.
 - `price`: the price this node puts into the update for the asset; `0` when the asset is not in it.
 - `calculated`: the price calculated in this round; `0` when there was none.
+- `last`: for the origin `capped`, the last price on chain that the step was counted from.
 - `origin`: where `price` came from.
   - `calculated`: calculated in this round.
+  - `capped`: calculated, but further than one step from the last price on chain, so the price at the step is
+    published (see "The step of a published price").
   - `last on-chain price`: nothing was calculated, and the heartbeat publishes the last price on chain again.
   - `below threshold`: calculated, but it moved less than the asset's threshold since the last price on chain, so it
     is not published.

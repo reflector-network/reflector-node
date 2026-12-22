@@ -5,7 +5,7 @@ const {getPricesForContract} = require('../prices/price-manager')
 const {logFeedPrices} = require('../prices/price-trail')
 const logger = require('../../logger')
 const {getAccount, withDeadline} = require('../../utils')
-const {getPriceDiff} = require('../../utils/price-utils')
+const {getPriceDiff, limitPriceStep} = require('../../utils/price-utils')
 const {roundSyncDelay} = require('../sync-delays')
 const RunnerBase = require('./runner-base')
 const {getRetryTimes} = require('./round-read-retry')
@@ -118,7 +118,7 @@ class OracleRunner extends RunnerBase {
                 //past attempt 1 the error goes to the worker, which writes the warning
                 if (err?.code !== dataNotHeldCode || Date.now() >= syncTimestamp + firstAttemptTimeout)
                     throw err
-                //this node signs nothing in attempt 1 and reads again in attempt 2. A beam loads its history now, so that
+                //this node signs nothing in attempt 1 and reads again in attempt 2. The history is loaded now, so that
                 //attempt 2 does not spend its time on it
                 lacksData = true
                 this.__warnDataNotHeld(timestamp, err)
@@ -195,7 +195,8 @@ class OracleRunner extends RunnerBase {
             !useRetryGrid
         )
         //log only: written also when nothing is published below
-        logFeedPrices(this.contractId, timestamp, trail, calculated, prices)
+        const last = this.__getLastOnChainPrices(assets.length).map(reference => reference?.price || 0n)
+        logFeedPrices(this.contractId, timestamp, trail, calculated, prices, last)
         if (prices.filter(price => price !== 0n).length === 0) {
             logger.trace({msg: 'No prices to update', contract: this.contractId, timestamp})
             return null
@@ -251,15 +252,13 @@ class OracleRunner extends RunnerBase {
     }
 
     /**
-     * A beam that lacks the data of the round loads its on-chain price history before attempt 2. A failed load is not an
+     * A node that lacks the data of the round loads the on-chain price history before attempt 2. A failed load is not an
      * error of the round: attempt 2 loads it again
      * @param {number} timestamp - the round's timestamp
      * @param {number} timeframe - contract timeframe in milliseconds
      * @returns {Promise<void>}
      */
     async __loadHistoryEarly(timestamp, timeframe) {
-        if (this.__oracleType === ContractTypes.ORACLE)
-            return
         try {
             await this.__loadPriceUpdateHistory(timestamp, timeframe, container.settingsManager.getPriceHeartbeat())
         } catch (err) {
@@ -344,7 +343,8 @@ class OracleRunner extends RunnerBase {
     }
 
     /**
-     * Applies the heartbeat fill-in and the per-asset threshold to the fetched prices. Both decisions read only the
+     * Limits the step of each fetched price from the last price on chain (limitPriceStep), then, for a
+     * beam, applies the heartbeat fill-in and the per-asset threshold. All these decisions read only the
      * entries this tick loaded from the chain, never per-process state, so every honest node reaches the same payload.
      * @param {bigint[]} prices - Array of fetched prices
      * @param {number} timestamp - Current timestamp
@@ -356,15 +356,31 @@ class OracleRunner extends RunnerBase {
      * @throws {Error} when this tick's history load failed, so the node abstains
      */
     async __getPricesToUpdate(prices, timestamp, heartbeat, timeframe, assets, reuseHistory = false) {
-        if (this.__oracleType === ContractTypes.ORACLE)
-            return prices
-
         if (!(reuseHistory && this.__historyLoadedFor === timestamp))
             await this.__loadPriceUpdateHistory(timestamp, timeframe, heartbeat)
         //no reference this tick: abstain rather than sign a payload the nodes that could read the history will not
         if (this.__historyLoadFailed)
             throw new Error('Price history load failed; abstaining from this tick')
         const lastPrices = this.__getLastOnChainPrices(assets.length)
+        //a published price moves at most one step from the last price on chain; the threshold below is checked with
+        //the calculated prices
+        const calculated = [...prices]
+        for (let assetIndex = 0; assetIndex < assets.length; assetIndex++) {
+            const lastPrice = lastPrices[assetIndex]?.price
+            if (!assets[assetIndex] || !prices[assetIndex] || !lastPrice)
+                continue
+            prices[assetIndex] = limitPriceStep(lastPrice, prices[assetIndex], timeframe)
+            if (prices[assetIndex] !== calculated[assetIndex])
+                logger.warn({
+                    msg: 'Price step limited',
+                    ...this.__contractInfo,
+                    timestamp,
+                    asset: assets[assetIndex].code,
+                    last: lastPrice.toString(),
+                    calculated: calculated[assetIndex].toString(),
+                    published: prices[assetIndex].toString()
+                })
+        }
         //read from this tick's load only: when the chain drops an entry newer than the boundary while an older one
         //survives (a lowered period shortens the TTL of later writes), a node that remembered it would take the threshold
         //branch while a restarted node takes the heartbeat branch - two payloads
@@ -374,7 +390,11 @@ class OracleRunner extends RunnerBase {
         //An empty load (nothing on chain within the window) also counts as a gap.
         const mostRecentLoaded = descOrderedTimestamps[0]
         const isHeartbeatUpdate = mostRecentLoaded === undefined || mostRecentLoaded < normalizeTimestamp(timestamp, heartbeat)
-        logger.trace({msg: 'Checking price updates', contract: this.contractId, timestamp, isHeartbeatUpdate, heartbeat, mostRecentLoaded})
+        const entries = descOrderedTimestamps.length
+        logger.trace({msg: 'Checking price updates', contract: this.contractId, timestamp, isHeartbeatUpdate, heartbeat, mostRecentLoaded, entries})
+        //the heartbeat and the thresholds are for the beam only
+        if (this.__oracleType === ContractTypes.ORACLE)
+            return prices
 
         for (let assetIndex = 0; assetIndex < assets.length; assetIndex++) {
             if (!assets[assetIndex]) //asset is not active
@@ -389,7 +409,7 @@ class OracleRunner extends RunnerBase {
             if (!lastPrice)
                 continue //we can't calc diff if no last price present
 
-            const priceDiff = getPriceDiff(lastPrice, prices[assetIndex])
+            const priceDiff = getPriceDiff(lastPrice, calculated[assetIndex])
             const threshold = assets[assetIndex]?.threshold || 0
             //skip price update if price change is less than threshold
             if (priceDiff < threshold)
