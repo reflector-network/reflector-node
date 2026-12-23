@@ -4,6 +4,12 @@
 
 Check [architecture and general concepts overview](docs/how-it-works.md) to learn what's inside and how it works.
 
+## Before you use an asset
+
+A feed publishes the price that an asset's markets show. Before a contract or a service relies on an asset of a feed,
+check that the asset fits that use: its markets, the age of its price (the `timestamp` against the ledger time) and its
+price history.
+
 ## Usage | Prerequisites
 
 1. Build and deploy [Reflector Oracle contract](https://github.com/reflector-network/reflector-contract).
